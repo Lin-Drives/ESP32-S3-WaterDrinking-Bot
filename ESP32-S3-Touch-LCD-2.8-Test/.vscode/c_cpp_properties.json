@@ -21,6 +21,14 @@
         ],
         "limitSymbolsToIncludedHeaders": false
       }
+    },
+    {
+      "name": "Mac",
+      "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${config:idf.currentSetup}/components/**"
+      ]
     }
   ],
   "version": 4
