@@ -1,2 +1,5 @@
 # Generated from the local ESP-IDF installation
 /macOS.code-workspace
+
+# Local build, device logs and Terminal viewer state
+/.esp-local/

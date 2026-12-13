@@ -46,3 +46,24 @@ I (2418) main_task: Returned from app_main()
 切换 ESP-IDF 版本后，请检查工程的 `.vscode/settings.json`。如果扩展写入了本机的 `idf.currentSetup` 绝对路径，将它保留在对应平台的工作区中，避免提交到共享设置。
 
 共享的 C/C++ 配置保留原 Windows 项 `ESP-IDF`，macOS 使用 `Mac`。如安装 Microsoft C/C++ 扩展且配置未自动切换，可用命令面板的 C/C++ 配置选择命令切换。旧版扩展任务保留供 Windows 使用，macOS 使用乐鑫 ESP-IDF 扩展自带的命令。
+
+## macOS 实时编译与烧录窗口
+
+先按上节生成本机工作区。下面的命令在仓库根目录执行，使用 ESP-IDF 5.5 的 Python 环境（含 esptool 4 和 pyserial）。第一次建议先只编译。
+
+```zsh
+IDF_PY="$HOME/Work/05_Tools/Espressif/tools/python_env/idf5.5_py3.12_env/bin/python3"
+"$IDF_PY" tools/board.py
+```
+
+**烧录会覆盖板上的程序并复位。** 应先备份需要保留的内容。该示例在 SD 卡挂载失败时可能自动格式化，请提前备份卡内数据或移除卡片。关闭其他串口监视器，确认连接的是目标 ESP32-S3 后再执行。
+
+```zsh
+"$IDF_PY" tools/board.py --flash
+```
+
+- 默认只接受唯一一台乐鑫原生 USB Serial/JTAG 设备。连接多块板时用 `"$IDF_PY" -m serial.tools.list_ports -v` 查找设备，再加 `--port /dev/cu.usbmodem…` 指定真实端口。
+- 首次打开 Terminal 日志窗口，后续运行会复用仍在监听的窗口。显示端只读日志。按 Ctrl+C 退出显示不会中止编译或烧录。启动任务的终端会报告进度和最终结果。
+- `--flash` 先编译，再按生成的地址表写入并校验，复位后默认监听 15 秒，使用 `--seconds 30` 可改为 30 秒。工具检查一次匹配的 ELF 哈希和进入 `app_main` 的日志。串口输出设置改变或启动过慢时，应检查原始日志，不要直接认定烧录失败。
+- `.esp-local/` 是工具专用目录。每次同步会覆盖其中的源码副本并删除副本内多余文件，请只编辑仓库工程源码。编译产物在 `.esp-local/build/`，每轮日志独立保存，`.esp-local/current.log` 指向最新一份。这些文件不提交。工具不会自动备份 Flash。
+- 第一次实机验证见 [调试记录 003](docs/调试记录/003_Mac编译与烧录.md)。
