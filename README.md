@@ -26,6 +26,7 @@ I (2418) main_task: Returned from app_main()
 ## 按需阅读
 
 - 继续开发时先看 [项目状态](docs/项目状态.md) 和 [近期任务](docs/TODO.md)。
+- [学习笔记 01｜软件分层、消息传递与 FreeRTOS 双任务设计](docs/学习笔记/001_软件分层与FreeRTOS双任务设计.md)
 - 了解产品目标看 [项目计划](docs/项目计划.md)，了解选择理由看 [技术决策](docs/技术决策.md)。
 - 第一次接板先看 [USB 通信验证](docs/调试记录/001_USB通信验证.md)，遇到引脚问题查 [硬件资源](docs/硬件资源.md)。
 - 协作、测试、提交和跨会话交接规则见 [AGENTS.md](AGENTS.md)。
