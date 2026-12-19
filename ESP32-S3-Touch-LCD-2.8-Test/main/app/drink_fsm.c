@@ -78,6 +78,47 @@ drink_fsm_result_t drink_fsm_init(drink_fsm_t *fsm, int64_t now, int64_t interva
 }
 
 /**
+ * @brief Resume a countdown, snooze, or pending reminder after reboot.
+ * @param[out] fsm State machine storage to initialize.
+ * @param[in] now_ms Nonnegative time on the new monotonic clock, in milliseconds.
+ * @param[in] interval_ms Configured duration of a full round, in milliseconds.
+ * @param[in] checkpoint Saved phase and remaining time.
+ * @return DRINK_FSM_OK on success; DRINK_FSM_INVALID on inconsistent timing or overflow.
+ */
+drink_fsm_result_t drink_fsm_resume(drink_fsm_t *fsm, int64_t now_ms, int64_t interval_ms,
+                                    drink_fsm_checkpoint_t checkpoint)
+{
+    drink_fsm_t restored;
+    if (!fsm || drink_fsm_init(&restored, now_ms, interval_ms) != DRINK_FSM_OK)
+        return DRINK_FSM_INVALID;
+
+    drink_fsm_snapshot_t *state = &restored.state;
+    switch (checkpoint.phase) {
+    case DRINK_FSM_COUNTING:
+        if (checkpoint.remaining_ms <= 0 || checkpoint.remaining_ms > interval_ms)
+            return DRINK_FSM_INVALID;
+        state->round_elapsed_before_start_ms = interval_ms - checkpoint.remaining_ms;
+        state->next_reminder_ms = now_ms + checkpoint.remaining_ms;
+        break;
+    case DRINK_FSM_SNOOZED:
+        if (checkpoint.remaining_ms <= 0 || checkpoint.remaining_ms > DRINK_FSM_SNOOZE_MS ||
+            !add_ms(now_ms, checkpoint.remaining_ms, &state->next_reminder_ms))
+            return DRINK_FSM_INVALID;
+        state->phase = DRINK_FSM_SNOOZED;
+        break;
+    case DRINK_FSM_REMINDING:
+        if (checkpoint.remaining_ms != 0) return DRINK_FSM_INVALID;
+        begin_reminder(state, now_ms);
+        update(state, now_ms);
+        break;
+    default:
+        return DRINK_FSM_INVALID;
+    }
+    *fsm = restored;
+    return DRINK_FSM_OK;
+}
+
+/**
  * @brief Advance the state machine to the supplied time.
  * @param[in,out] fsm Initialized state machine.
  * @param[in] now Monotonic time in milliseconds, no earlier than the previous time.
@@ -118,17 +159,20 @@ drink_fsm_result_t drink_fsm_handle(drink_fsm_t *fsm, int64_t now, const drink_f
         s.confirmed_count++;
         s.last_confirm_ms = now;
         s.round_start_ms = now;
+        s.round_elapsed_before_start_ms = 0;
         s.phase = DRINK_FSM_COUNTING;
         s.next_reminder_ms = deadline;
         s.reminder_start_ms = s.bright_start_ms = -1;
         s.bright = false;
         break;
-    case DRINK_FSM_SNOOZE:
+    case DRINK_FSM_SNOOZE: {
         if (s.phase != DRINK_FSM_REMINDING) {
             fsm->state = s;
             return DRINK_FSM_IGNORED;
         }
-        if (s.snooze_sequence == UINT64_MAX || !add_ms(now, DRINK_FSM_SNOOZE_MS, &deadline))
+        int64_t delay = event->snooze_ms == 0 ? DRINK_FSM_SNOOZE_MS : event->snooze_ms;
+        if (delay < 0 || delay > DRINK_FSM_SNOOZE_MS || s.snooze_sequence == UINT64_MAX ||
+            !add_ms(now, delay, &deadline))
             return DRINK_FSM_INVALID;
         s.phase = DRINK_FSM_SNOOZED;
         s.next_reminder_ms = deadline;
@@ -137,8 +181,11 @@ drink_fsm_result_t drink_fsm_handle(drink_fsm_t *fsm, int64_t now, const drink_f
         s.reminder_start_ms = s.bright_start_ms = -1;
         s.bright = false;
         break;
-    case DRINK_FSM_SET_INTERVAL:
-        if (event->interval_ms <= 0 || !add_ms(s.round_start_ms, event->interval_ms, &deadline))
+    }
+    case DRINK_FSM_SET_INTERVAL: {
+        int64_t remaining_at_start = event->interval_ms > s.round_elapsed_before_start_ms ?
+                                     event->interval_ms - s.round_elapsed_before_start_ms : 0;
+        if (event->interval_ms <= 0 || !add_ms(s.round_start_ms, remaining_at_start, &deadline))
             return DRINK_FSM_INVALID;
         s.interval_ms = event->interval_ms;
         if (s.phase == DRINK_FSM_COUNTING) {
@@ -147,6 +194,7 @@ drink_fsm_result_t drink_fsm_handle(drink_fsm_t *fsm, int64_t now, const drink_f
             update(&s, now);
         }
         break;
+    }
     }
     fsm->state = s;
     return DRINK_FSM_OK;

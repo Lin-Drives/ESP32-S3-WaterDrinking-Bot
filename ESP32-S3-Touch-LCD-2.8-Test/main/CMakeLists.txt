@@ -5,6 +5,12 @@ idf_component_register(
         "app/diag_comm.c"
         "app/confirm_guard.c"
         "app/drink_fsm.c"
+        "app/drink_settings.c"
+        "app/drink_timer_store.c"
+        "ui/drink_ui.c"
+        "ui/drink_ui_flow.c"
+        "ui/gudu.c"
+        "ui/drink_font.c"
         "LCD_Driver/Vernon_ST7789T/Vernon_ST7789T.c"
         "LCD_Driver/ST7789.c"
         "Touch_Driver/esp_lcd_touch/esp_lcd_touch.c"
@@ -14,10 +20,12 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "app"
+        "ui"
         "LCD_Driver"
         "LCD_Driver/Vernon_ST7789T"
         "Touch_Driver"
         "Touch_Driver/esp_lcd_touch"
         "LVGL_Driver"
         "PWR_Key"
+    PRIV_REQUIRES nvs_flash
 )

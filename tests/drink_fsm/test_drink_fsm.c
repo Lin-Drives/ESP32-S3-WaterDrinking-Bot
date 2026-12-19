@@ -32,7 +32,8 @@ static int64_t next(drink_fsm_t *f) { int64_t t; assert(drink_fsm_next_deadline(
  * @return The result returned by drink_fsm_handle.
  */
 static drink_fsm_result_t event(drink_fsm_t *f, int64_t t, drink_fsm_event_type_t type, uint64_t round, int64_t interval) {
-    drink_fsm_event_t e = {type, round, interval}; return drink_fsm_handle(f, t, &e);
+    drink_fsm_event_t e = {.type = type, .round = round, .interval_ms = interval};
+    return drink_fsm_handle(f, t, &e);
 }
 /**
  * @brief Check reminder timing, brightness, and repeated wakeups.
@@ -118,8 +119,36 @@ static void boundaries(void) {
     assert(event(&f, INT64_MAX, DRINK_FSM_SET_INTERVAL, 0, 0) == DRINK_FSM_INVALID);
     assert(!drink_fsm_snapshot(NULL, &after) && !drink_fsm_next_deadline(&f, NULL));
 }
+
+/** @brief Check resumed countdown, interval changes, snooze, reminder, and invalid checkpoints. */
+static void restored_timing(void)
+{
+    drink_fsm_t f;
+    drink_fsm_checkpoint_t checkpoint = { DRINK_FSM_COUNTING, 20 * MIN };
+    assert(drink_fsm_resume(&f, 1000, 65 * MIN, checkpoint) == DRINK_FSM_OK);
+    assert(next(&f) == 1000 + 20 * MIN && snap(&f).round_elapsed_before_start_ms == 45 * MIN);
+    assert(event(&f, 1000 + 2 * MIN, DRINK_FSM_SET_INTERVAL, 0, 70 * MIN) == DRINK_FSM_OK);
+    assert(next(&f) - snap(&f).now_ms == 23 * MIN);
+    assert(event(&f, 1000 + 2 * MIN, DRINK_FSM_SET_INTERVAL, 0, 40 * MIN) == DRINK_FSM_OK);
+    assert(snap(&f).phase == DRINK_FSM_REMINDING);
+    assert(event(&f, 1000 + 2 * MIN, DRINK_FSM_CONFIRM, 1, 0) == DRINK_FSM_OK);
+    assert(snap(&f).confirmed_count == 1 && snap(&f).round_elapsed_before_start_ms == 0);
+    assert(next(&f) - snap(&f).now_ms == 40 * MIN);
+
+    checkpoint = (drink_fsm_checkpoint_t){ DRINK_FSM_SNOOZED, 2 * MIN };
+    assert(drink_fsm_resume(&f, 1000, 10 * MIN, checkpoint) == DRINK_FSM_OK);
+    assert(snap(&f).phase == DRINK_FSM_SNOOZED && next(&f) == 1000 + 2 * MIN);
+    assert(drink_fsm_advance(&f, 1000 + 2 * MIN) == DRINK_FSM_OK && snap(&f).phase == DRINK_FSM_REMINDING);
+    checkpoint = (drink_fsm_checkpoint_t){ DRINK_FSM_REMINDING, 0 };
+    assert(drink_fsm_resume(&f, 1000, 10 * MIN, checkpoint) == DRINK_FSM_OK);
+    assert(snap(&f).phase == DRINK_FSM_REMINDING && snap(&f).bright && snap(&f).confirmed_count == 0);
+    assert(drink_fsm_resume(&f, 1000, MIN, (drink_fsm_checkpoint_t){ DRINK_FSM_COUNTING, 2 * MIN }) == DRINK_FSM_INVALID);
+    assert(drink_fsm_resume(&f, 1000, MIN, (drink_fsm_checkpoint_t){ DRINK_FSM_SNOOZED, 0 }) == DRINK_FSM_INVALID);
+    assert(snap(&f).phase == DRINK_FSM_REMINDING);
+}
+
 /**
  * @brief Run the state-machine test suite.
  * @return Zero after all assertions pass.
  */
-int main(void) { timing(); snooze_example(); confirmation(); intervals(); boundaries(); puts("drink_fsm: all tests passed"); }
+int main(void) { timing(); snooze_example(); confirmation(); intervals(); boundaries(); restored_timing(); puts("drink_fsm: all tests passed"); }

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+project="$root/ESP32-S3-Touch-LCD-2.8-Test"
+tests="$root/tests/drink_ui"
+lvgl="$project/components/lvgl__lvgl"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/drink-ui-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+mkdir "$tmp/freertos"
+for header in freertos/FreeRTOS.h freertos/queue.h esp_heap_caps.h PWR_Key.h LVGL_Driver.h; do
+    printf '#include "host_ui.h"\n' > "$tmp/$header"
+done
+
+cd "$lvgl"
+# Vendored LVGL source paths contain no whitespace.
+set -- $(find src -name '*.c' -print)
+${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_MEM_SIZE=49152 \
+  -I "$lvgl" -I "$project/main/ui" -I "$project/main/app" -I "$tests" \
+  -I "$root/tests/drink_settings" -I "$tmp" \
+  "$tests/test_drink_ui.c" "$project/main/ui/drink_ui_flow.c" "$project/main/ui/gudu.c" \
+  "$project/main/ui/drink_font.c" "$project/main/app/drink_fsm.c" "$project/main/app/confirm_guard.c" \
+  "$@" -o "$tmp/test"
+"$tmp/test"

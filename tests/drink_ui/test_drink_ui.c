@@ -1,0 +1,476 @@
+/** @file
+ * @brief Exercise the shipped UI with real LVGL input and a headless 240x320 display.
+ */
+#include <assert.h>
+#include <stdlib.h>
+
+#include "host_ui.h"
+
+/* Drive the private UI reactor without exposing test entry points in the firmware. */
+#include "drink_ui.c"
+
+static int64_t clock_ms;
+static lv_indev_t *input;
+static lv_indev_data_t touch;
+static lv_disp_draw_buf_t draw_buffers;
+static lv_disp_drv_t display_driver;
+static lv_indev_drv_t input_driver;
+static lv_color_t draw_pixels[240 * 16];
+static lv_color_t panel[320][240];
+static diag_event_t command;
+static unsigned sends;
+static bool queue_full;
+static uint8_t pwm;
+static diag_snapshot_t backend;
+static drink_fsm_t fsm;
+
+QueueHandle_t diag_events;
+QueueHandle_t diag_latest;
+uint8_t LCD_Backlight = 70;
+
+/**
+ * @brief Record a partial LVGL flush into the virtual display.
+ * @param[in] driver LVGL display driver.
+ * @param[in] area Rectangle being flushed.
+ * @param[in] pixels Pixel data in scan order.
+ */
+static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels)
+{
+    assert(area->x1 >= 0 && area->x2 < 240 && area->y1 >= 0 && area->y2 < 320);
+    for (int y = area->y1; y <= area->y2; ++y) {
+        for (int x = area->x1; x <= area->x2; ++x) panel[y][x] = *pixels++;
+    }
+    lv_disp_flush_ready(driver);
+}
+
+/**
+ * @brief Supply the current simulated touch sample.
+ * @param[in] driver LVGL pointer driver.
+ * @param[out] data Touch sample.
+ */
+static void read_pointer(lv_indev_drv_t *driver, lv_indev_data_t *data)
+{
+    (void)driver;
+    *data = touch;
+}
+
+/** @brief Register the host display and simulated pointer. */
+void LVGL_Init(void)
+{
+    lv_init();
+    lv_disp_draw_buf_init(&draw_buffers, draw_pixels, NULL, 240 * 16);
+    lv_disp_drv_init(&display_driver);
+    display_driver.hor_res = 240;
+    display_driver.ver_res = 320;
+    display_driver.draw_buf = &draw_buffers;
+    display_driver.flush_cb = flush;
+    lv_disp_drv_register(&display_driver);
+    lv_indev_drv_init(&input_driver);
+    input_driver.type = LV_INDEV_TYPE_POINTER;
+    input_driver.read_cb = read_pointer;
+    input = lv_indev_drv_register(&input_driver);
+}
+
+/** @brief Ignore physical power-button polling. */
+void PWR_Loop(void) {}
+
+/**
+ * @brief Capture requested backlight output.
+ * @param[in] value PWM percentage.
+ */
+void Set_Backlight(uint8_t value) { pwm = value; }
+
+/** @brief Ignore the scheduler pause in this single-threaded test. */
+void vTaskSuspendAll(void) {}
+
+/**
+ * @brief Ignore resuming the scheduler.
+ * @return Zero, with no running scheduler.
+ */
+int xTaskResumeAll(void) { return 0; }
+
+/**
+ * @brief Fail if the firmware's infinite task loop is entered.
+ * @param[in] ticks Unused delay.
+ */
+void vTaskDelay(TickType_t ticks) { (void)ticks; abort(); }
+
+/**
+ * @brief Record the latest UI operation unless the fixture queue is full.
+ * @param[in] queue Unused event queue identity.
+ * @param[in] item Event to capture.
+ * @param[in] wait Must be zero.
+ * @return True if captured.
+ */
+int xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait)
+{
+    (void)queue;
+    assert(wait == 0);
+    if (queue_full) return 0;
+    command = *(const diag_event_t *)item;
+    ++sends;
+    return pdPASS;
+}
+
+/**
+ * @brief Supply no messages to the unused firmware task loop.
+ * @param[in] queue Unused queue identity.
+ * @param[out] item Unused event storage.
+ * @param[in] wait Unused timeout.
+ * @return Zero.
+ */
+int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
+{
+    (void)queue;
+    (void)item;
+    (void)wait;
+    return 0;
+}
+
+/**
+ * @brief Return the simulated time.
+ * @return Monotonic microseconds.
+ */
+int64_t esp_timer_get_time(void) { return clock_ms * 1000; }
+
+/**
+ * @brief Discard serial output from the fixture.
+ * @param[in] tag Unused log component.
+ * @param[in] format Unused format.
+ * @param[in] ... Unused arguments.
+ */
+void test_log(const char *tag, const char *format, ...) { (void)tag; (void)format; }
+
+/**
+ * @brief Return a fixed stack watermark.
+ * @param[in] task Unused task handle.
+ * @return Fixture watermark in bytes.
+ */
+unsigned uxTaskGetStackHighWaterMark(void *task) { (void)task; return 1000; }
+
+/**
+ * @brief Return a synthetic minimum free heap.
+ * @param[in] caps Unused heap selector.
+ * @return Fixture bytes.
+ */
+size_t heap_caps_get_minimum_free_size(uint32_t caps) { (void)caps; return 200000; }
+
+/**
+ * @brief Return a synthetic maximum free block.
+ * @param[in] caps Unused heap selector.
+ * @return Fixture bytes.
+ */
+size_t heap_caps_get_largest_free_block(uint32_t caps) { (void)caps; return 100000; }
+
+/**
+ * @brief Run one UI frame after moving time and publishing a fresh App snapshot.
+ * @param[in] elapsed Milliseconds since the previous frame.
+ */
+static void frame(unsigned elapsed)
+{
+    clock_ms += elapsed;
+    lv_tick_inc(elapsed);
+    assert(drink_fsm_advance(&fsm, clock_ms) == DRINK_FSM_OK);
+    drink_fsm_snapshot(&fsm, &backend.drink);
+    apply_snapshot(&backend, esp_timer_get_time());
+    drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending);
+    show_page(input);
+    update_backlight();
+    update_text(clock_ms);
+    animate(clock_ms);
+    lv_timer_handler();
+}
+
+/**
+ * @brief Inject a press or release at a screen coordinate.
+ * @param[in] x Horizontal coordinate.
+ * @param[in] y Vertical coordinate.
+ * @param[in] state Touch state.
+ */
+static void contact(int x, int y, lv_indev_state_t state)
+{
+    touch = (lv_indev_data_t){ .state = state, .point = {x, y} };
+    frame(35);
+    frame(35);
+}
+
+/**
+ * @brief Inject a complete independent short tap.
+ * @param[in] x Horizontal coordinate.
+ * @param[in] y Vertical coordinate.
+ */
+static void tap(int x, int y)
+{
+    contact(x, y, LV_INDEV_STATE_PRESSED);
+    contact(x, y, LV_INDEV_STATE_RELEASED);
+}
+
+/**
+ * @brief Advance directly to a phase boundary while keeping LVGL ticks current.
+ * @param[in] when Target monotonic time in milliseconds.
+ */
+static void at(int64_t when)
+{
+    assert(when > clock_ms);
+    frame((unsigned)(when - clock_ms));
+}
+
+/**
+ * @brief Process the last UI drink command on the real drink FSM.
+ */
+static void accept_drink_command(void)
+{
+    assert(command.kind == DIAG_EVENT_CONFIRM || command.kind == DIAG_EVENT_SNOOZE);
+    drink_fsm_event_t event = {
+        .type = command.kind == DIAG_EVENT_CONFIRM ? DRINK_FSM_CONFIRM : DRINK_FSM_SNOOZE,
+        .round = command.round,
+        .snooze_ms = backend.short_mode ? DIAG_SHORT_SNOOZE_MS : 0,
+    };
+    assert(drink_fsm_handle(&fsm, clock_ms, &event) == DRINK_FSM_OK);
+    if (command.kind == DIAG_EVENT_CONFIRM) {
+        backend.has_confirm_result = true;
+        backend.confirm_sequence = command.sequence;
+        backend.confirm_result = DRINK_FSM_OK;
+    }
+    frame(35);
+}
+
+/**
+ * @brief Check that all glyphs are real and a one-line caption fits its available width.
+ * @param[in] text UTF-8 caption.
+ * @param[in] font Font used by the label.
+ * @param[in] max_width Available pixels, or zero for coverage check only.
+ */
+static void check_caption(const char *text, const lv_font_t *font, int max_width)
+{
+    uint32_t offset = 0;
+    while (text[offset]) {
+        uint32_t unicode = _lv_txt_encoded_next(text, &offset);
+        lv_font_glyph_dsc_t glyph;
+        assert(lv_font_get_glyph_dsc(font, &glyph, unicode, 0) && !glyph.is_placeholder);
+    }
+    if (max_width) assert(lv_txt_get_width(text, (uint32_t)strlen(text), font, 0, LV_TEXT_FLAG_NONE) <= max_width);
+}
+
+/**
+ * @brief Save the virtual display for optional visual inspection.
+ * @param[in] name Screen name used for the local file.
+ */
+static void save_screen(const char *name)
+{
+    const char *directory = getenv("DRINK_UI_SCREEN_DIR");
+    if (directory == NULL) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.ppm", directory, name);
+    FILE *file = fopen(path, "wb");
+    assert(file);
+    fputs("P6\n240 320\n255\n", file);
+    for (unsigned y = 0; y < 320; ++y) {
+        for (unsigned x = 0; x < 240; ++x) {
+            lv_color32_t color = {.full = lv_color_to32(panel[y][x])};
+            uint8_t rgb[] = { color.ch.red, color.ch.green, color.ch.blue };
+            assert(fwrite(rgb, sizeof(rgb), 1, file) == 1);
+        }
+    }
+    fclose(file);
+}
+
+/**
+ * @brief Test gesture gating, feedback, settings, reminder preemption, and repeat timing.
+ * @return Zero when all assertions pass.
+ */
+int main(void)
+{
+    LVGL_Init();
+    create_home();
+    create_settings();
+    create_alerts();
+    create_diagnostics();
+    backend.settings = (drink_settings_t){60, DRINK_STYLE_GENTLE};
+    backend.app_stack_free = 1000;
+    assert(drink_fsm_init(&fsm, 0, 600000) == DRINK_FSM_OK);
+    frame(40);
+    assert(visible == DRINK_UI_HOME);
+    save_screen("home");
+
+    /* First touch over the future confirmation button must never record a drink. */
+    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    assert(visible == DRINK_UI_CONTROLS && sends == 0);
+    frame(800);
+    contact(120, 280, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+    save_screen("controls");
+
+    /* A long press on an active button and an unsuccessful enqueue must never record. */
+    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    frame(800);
+    contact(120, 280, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+    queue_full = true;
+    tap(120, 280);
+    assert(sends == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
+    queue_full = false;
+    tap(120, 280);
+    assert(sends == 1 && command.round == 1);
+    tap(120, 280);
+    assert(sends == 1);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == 1);
+    assert(flow.feedback_fill < 100 || screens[visible].pose.fullness == 100);
+    at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_HOME);
+
+    tap(200, 28);
+    assert(visible == DRINK_UI_CONTROLS);
+    frame(15000);
+    assert(visible == DRINK_UI_HOME);
+    tap(200, 28);
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS);
+    tap(120, 89);
+    tap(205, 49);
+    tap(120, 190);
+    assert(draft.interval_minutes == 50 && draft.style == DRINK_STYLE_PLAYFUL);
+    save_screen("settings");
+
+    tap(120, 294);
+    assert(command.kind == DIAG_EVENT_SAVE_SETTINGS && save_pending);
+    backend.has_save_result = true;
+    backend.save_sequence = command.sequence + 1;
+    frame(35);
+    assert(save_pending);
+    backend.save_sequence = command.sequence;
+    backend.save_result = DRINK_SETTINGS_WRITE_FAILED;
+    frame(35);
+    assert(!save_pending && latest.settings.interval_minutes == 60 && draft.interval_minutes == 50);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "保存失败，请重试") == 0);
+    tap(120, 294);
+    backend.save_sequence = command.sequence;
+    backend.save_result = DRINK_SETTINGS_SAVED;
+    backend.settings = draft;
+    frame(35);
+    assert(!save_pending && latest.settings.interval_minutes == 50);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "已保存") == 0);
+    tap(37, 49);
+    frame(60000);
+    assert(visible == DRINK_UI_HOME);
+    tap(120, 220);
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50);
+    tap(206, 49);
+    assert(draft.interval_minutes == 55);
+
+    /* Hold over the new reminder's snooze button, using the old save button. */
+    while (latest.drink.next_reminder_ms - clock_ms > 45000) {
+        frame(44000);
+        tap(120, 190);
+    }
+    at(latest.drink.next_reminder_ms - 150);
+    unsigned prior = sends;
+    contact(120, 294, LV_INDEV_STATE_PRESSED);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(strcmp(lv_label_get_text(snooze_label), "5 分钟后提醒") == 0);
+    contact(120, 294, LV_INDEV_STATE_RELEASED);
+    assert(sends == prior);
+    save_screen("reminder");
+
+    int64_t first = latest.drink.reminder_start_ms;
+    at(first + DRINK_FSM_BRIGHT_MS);
+    assert(pwm == 35 && visible == DRINK_UI_REMINDER);
+    at(first + DRINK_FSM_REPEAT_MS);
+    assert(pwm == 100 && drink_ui_reminder_tier(&latest.drink) == 1);
+    assert(latest.drink.confirmed_count == 1 && draft.interval_minutes == 55);
+    tap(120, 282);
+    assert(command.kind == DIAG_EVENT_SNOOZE);
+    accept_drink_command();
+    assert(visible == DRINK_UI_SNOOZED && flow.feedback_fill == 45 && latest.drink.confirmed_count == 1);
+    at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
+    tap(206, 49);
+    assert(draft.interval_minutes == 60);
+    while (latest.drink.next_reminder_ms - clock_ms > 45000) {
+        frame(44000);
+        tap(120, 190);
+    }
+    at(latest.drink.next_reminder_ms - 100);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && drink_ui_reminder_tier(&latest.drink) == 0);
+    assert(screens[visible].pose.fullness == 45);
+    tap(120, 222);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && flow.feedback_fill == 45);
+    frame(650);
+    assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift > 0);
+    save_screen("confirmed");
+    at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 60 && latest.settings.interval_minutes == 50);
+
+    tap(196, 294);
+    assert(visible == DRINK_UI_DIAGNOSTIC && pwm == 70);
+    report_memory(true);
+    tap(193, 241);
+    assert(pwm > 70);
+    tap(60, 75);
+    assert(command.kind == DIAG_EVENT_PING);
+    tap(64, 288);
+    assert(command.kind == DIAG_EVENT_SHORT_MODE && command.short_mode && mode_pending);
+    drink_fsm_t daily = fsm;
+    assert(drink_fsm_init(&fsm, clock_ms, 10000) == DRINK_FSM_OK);
+    backend.short_mode = true;
+    backend.last_sequence = command.sequence;
+    frame(35);
+    assert(visible == DRINK_UI_HOME && !mode_pending);
+    assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(strcmp(lv_label_get_text(snooze_label), "15 秒后提醒") == 0);
+    tap(120, 282);
+    assert(command.kind == DIAG_EVENT_SNOOZE && command.short_mode);
+    accept_drink_command();
+    assert(visible == DRINK_UI_SNOOZED && latest.drink.confirmed_count == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].message), "15 秒后提醒") == 0);
+    assert(latest.drink.next_reminder_ms - latest.drink.last_snooze_ms == 15000);
+    at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
+    at(latest.drink.next_reminder_ms - 1);
+    assert(visible == DRINK_UI_HOME && pwm == 35 && latest.drink.phase == DRINK_FSM_SNOOZED);
+    for (unsigned round = 1; round <= 2; ++round) {
+        at(latest.drink.next_reminder_ms);
+        assert(visible == DRINK_UI_REMINDER && pwm == 100 && latest.drink.confirmed_count == round - 1);
+        tap(120, 228);
+        assert(command.kind == DIAG_EVENT_CONFIRM && command.short_mode);
+        accept_drink_command();
+        assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == round);
+        at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+        assert(visible == DRINK_UI_HOME);
+    }
+    tap(120, 220);
+    tap(200, 28);
+    unsigned before = sends;
+    tap(120, 294);
+    assert(sends == before && strcmp(lv_label_get_text(screens[visible].status), "测试中不可保存") == 0);
+    tap(196, 294);
+    tap(64, 288);
+    assert(command.kind == DIAG_EVENT_SHORT_MODE && !command.short_mode);
+    fsm = daily;
+    backend.short_mode = false;
+    backend.last_sequence = command.sequence;
+    frame(35);
+    assert(visible == DRINK_UI_DIAGNOSTIC && !mode_pending);
+    assert(latest.settings.interval_minutes == 50 && latest.drink.interval_ms == 600000);
+
+    for (unsigned style = 0; style < DRINK_STYLE_COUNT; ++style) {
+        for (unsigned tier = 0; tier < 4; ++tier) check_caption(reminder_text[style][tier], &drink_font_zh, 224);
+        check_caption(reminder_text[style][0], &drink_font_zh, 166);
+        check_caption(confirm_text[style], &drink_font_zh, 240);
+        check_caption(snooze_text[style], &drink_font_zh, 240);
+    }
+    check_caption(short_snooze_text, &drink_font_zh, 208);
+    check_caption("120:00", &drink_font_clock, 240);
+    lv_mem_monitor_t pool;
+    lv_mem_monitor(&pool);
+    assert(pool.max_used <= 36 * 1024);
+    printf("drink_ui: input, settings, rendering and reminders passed (LVGL pool peak %zu B)\n", (size_t)pool.max_used);
+    return 0;
+}

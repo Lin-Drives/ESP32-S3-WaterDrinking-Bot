@@ -1,8 +1,7 @@
 /** @file
  * @brief Public types and operations for the drink reminder state machine.
  */
-#ifndef DRINK_FSM_H
-#define DRINK_FSM_H
+#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,9 +34,15 @@ typedef enum {
 } drink_fsm_event_type_t;
 
 typedef struct {
+    drink_fsm_phase_t phase;
+    int64_t remaining_ms; /* Time until countdown or snooze expires; zero for a pending reminder. */
+} drink_fsm_checkpoint_t;
+
+typedef struct {
     drink_fsm_event_type_t type;
     uint64_t round;      /* required for CONFIRM and SNOOZE */
     int64_t interval_ms; /* required for SET_INTERVAL, positive */
+    int64_t snooze_ms;   /* optional for SNOOZE, zero uses DRINK_FSM_SNOOZE_MS */
 } drink_fsm_event_t;
 
 typedef struct {
@@ -46,6 +51,7 @@ typedef struct {
     uint64_t confirmed_count;
     int64_t interval_ms;
     int64_t round_start_ms;
+    int64_t round_elapsed_before_start_ms; /* Countdown time carried over from a saved round. */
     int64_t now_ms;
     int64_t reminder_start_ms; /* continuous reminder segment; -1 if none */
     int64_t bright_start_ms;   /* most recent scheduled brightening; -1 if none */
@@ -70,6 +76,18 @@ typedef struct {
  * @note On failure the state machine is unchanged.
  */
 drink_fsm_result_t drink_fsm_init(drink_fsm_t *fsm, int64_t now_ms, int64_t interval_ms);
+
+/**
+ * @brief Resume saved timing in a new monotonic clock epoch.
+ * @param[out] fsm State machine storage to initialize.
+ * @param[in] now_ms Nonnegative monotonic start time in milliseconds.
+ * @param[in] interval_ms Positive configured interval in milliseconds.
+ * @param[in] checkpoint Saved phase and remaining time from the same configured interval.
+ * @return DRINK_FSM_OK on success; DRINK_FSM_INVALID when the saved timing cannot be restored.
+ * @note Starts with a fresh round identifier and confirmation count. On failure the FSM is unchanged.
+ */
+drink_fsm_result_t drink_fsm_resume(drink_fsm_t *fsm, int64_t now_ms, int64_t interval_ms,
+                                    drink_fsm_checkpoint_t checkpoint);
 
 /**
  * @brief Advance time and process a confirmation, snooze, or interval event.
@@ -109,5 +127,3 @@ bool drink_fsm_snapshot(const drink_fsm_t *fsm, drink_fsm_snapshot_t *out);
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* DRINK_FSM_H */

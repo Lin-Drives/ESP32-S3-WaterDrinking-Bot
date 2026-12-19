@@ -10,15 +10,21 @@
 #include "freertos/queue.h"
 
 #include "drink_fsm.h"
+#include "drink_settings.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define DIAG_SHORT_SNOOZE_SECONDS 15
+#define DIAG_SHORT_SNOOZE_MS (DIAG_SHORT_SNOOZE_SECONDS * INT64_C(1000))
+
 typedef enum {
     DIAG_EVENT_PING,
     DIAG_EVENT_CONFIRM,
     DIAG_EVENT_SNOOZE,
+    DIAG_EVENT_SAVE_SETTINGS,
+    DIAG_EVENT_SHORT_MODE,
 } diag_event_kind_t;
 
 typedef struct {
@@ -26,6 +32,8 @@ typedef struct {
     uint64_t round;
     uint32_t sequence;
     int64_t sent_us;
+    drink_settings_t settings;
+    bool short_mode;
 } diag_event_t;
 
 typedef struct {
@@ -41,6 +49,12 @@ typedef struct {
     bool has_confirm_result;
     uint32_t confirm_sequence;
     drink_fsm_result_t confirm_result;
+    drink_settings_t settings;
+    drink_settings_load_result_t settings_load_result;
+    bool short_mode;
+    bool has_save_result;
+    uint32_t save_sequence;
+    drink_settings_save_result_t save_result;
 } diag_snapshot_t;
 
 extern QueueHandle_t diag_events;

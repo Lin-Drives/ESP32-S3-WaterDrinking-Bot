@@ -1,0 +1,730 @@
+/** @file
+ * @brief Chinese LVGL drink interface, diagnostics, and App queue adapter.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_heap_caps.h"
+
+#include "PWR_Key.h"
+#include "LVGL_Driver.h"
+
+#include "confirm_guard.h"
+#include "diag_comm.h"
+#include "drink_ui.h"
+#include "drink_ui_flow.h"
+#include "gudu.h"
+
+LV_FONT_DECLARE(drink_font_zh);
+LV_FONT_DECLARE(drink_font_clock);
+
+#define COLOR_BG 0xEAF7FB
+#define COLOR_INK 0x123752
+#define COLOR_PRIMARY 0x146285
+#define COLOR_BUTTON 0xD4EAF2
+
+typedef enum {
+    UI_OPEN_SETTINGS,
+    UI_BACK_CONTROLS,
+    UI_OPEN_DIAGNOSTIC,
+    UI_BACK_SETTINGS,
+    UI_CONFIRM,
+    UI_SNOOZE,
+    UI_SAVE,
+    UI_MINUS,
+    UI_PLUS,
+    UI_STYLE_GENTLE,
+    UI_STYLE_PLAYFUL,
+    UI_STYLE_BRIEF,
+    UI_PING,
+    UI_BURST,
+    UI_SHORT_MODE,
+    UI_MINUTES = 100,
+} ui_control_t;
+
+typedef struct {
+    lv_obj_t *root;
+    lv_obj_t *actor;
+    gudu_pose_t pose;
+    lv_obj_t *time;
+    lv_obj_t *message;
+    lv_obj_t *status;
+    lv_obj_t *mode;
+} screen_t;
+
+static const char *TAG = "M2.5-ui";
+static screen_t screens[DRINK_UI_PAGE_COUNT];
+static drink_ui_flow_t flow;
+static drink_ui_page_t visible = DRINK_UI_HOME;
+static diag_snapshot_t latest;
+static confirm_guard_t confirmation_guard;
+static drink_settings_t draft;
+static uint32_t sequence;
+static uint32_t save_sequence;
+static uint32_t mode_sequence;
+static bool save_pending;
+static bool mode_pending;
+static lv_obj_t *style_button[DRINK_STYLE_COUNT];
+static lv_obj_t *interval_label;
+static lv_obj_t *confirmed_count;
+static lv_obj_t *diag_events_label;
+static lv_obj_t *diag_timing;
+static lv_obj_t *diag_stack;
+static lv_obj_t *diag_short_label;
+static lv_obj_t *snooze_label;
+static char short_snooze_text[32];
+static unsigned diagnostic_brightness = 70;
+
+static const char *const reminder_text[DRINK_STYLE_COUNT][4] = {
+    [DRINK_STYLE_GENTLE] = {"歇一歇，喝口水吧", "忙完这段，喝两口吧", "放松肩膀，喝点水吧", "停一停，喝口水好吗"},
+    [DRINK_STYLE_PLAYFUL] = {"叮！水杯来报到", "水杯在向你招手", "咕嘟两口，补个水？", "举杯，和我碰一个"},
+    [DRINK_STYLE_BRIEF] = {"该喝水了", "请喝水，稍作休息", "喝水后请确认", "饮水提醒待确认"},
+};
+static const char daily_snooze_text[] = "5 分钟后提醒";
+static const char *const snooze_text[] = {"好，五分钟后见", "我去眯五分钟", daily_snooze_text};
+static const char *const confirm_text[] = {"嗯，记好啦", "咕嘟，干杯！", "已记录"};
+static const char *const save_text[] = {
+    [DRINK_SETTINGS_SAVED] = "已保存",
+    [DRINK_SETTINGS_UNCHANGED] = "设置未变更",
+    [DRINK_SETTINGS_INVALID] = "设置值无效",
+    [DRINK_SETTINGS_WRITE_UNAVAILABLE] = "存储不可用",
+    [DRINK_SETTINGS_WRITE_FAILED] = "保存失败，请重试",
+    [DRINK_SETTINGS_TEST_MODE] = "测试中不可保存",
+};
+
+/**
+ * @brief Set a label to a constant string if its text changed.
+ * @param[in] label Label to update.
+ * @param[in] text String with static lifetime.
+ */
+static void set_static_text(lv_obj_t *label, const char *text)
+{
+    if (lv_label_get_text(label) != text) lv_label_set_text_static(label, text);
+}
+
+/**
+ * @brief Show the interval, selected style, and its preview from the unsaved draft.
+ */
+static void show_draft(void)
+{
+    screen_t *settings = &screens[DRINK_UI_SETTINGS];
+    lv_label_set_text_fmt(interval_label, "%u 分钟", (unsigned)draft.interval_minutes);
+    for (unsigned i = 0; i < DRINK_STYLE_COUNT; ++i) {
+        if ((drink_style_t)i == draft.style) lv_obj_add_state(style_button[i], LV_STATE_CHECKED);
+        else lv_obj_clear_state(style_button[i], LV_STATE_CHECKED);
+    }
+    set_static_text(settings->message, reminder_text[draft.style][0]);
+    static const gudu_face_t preview_faces[] = {GUDU_SMILE, GUDU_WINK, GUDU_TILT};
+    gudu_update(settings->actor, &settings->pose, (gudu_pose_t){ .fullness = 84, .face = preview_faces[draft.style] });
+}
+
+/**
+ * @brief Start a settings session with the last acknowledged values.
+ * @param[in] now_ms Current monotonic milliseconds.
+ */
+static void enter_settings(int64_t now_ms)
+{
+    draft = latest.settings;
+    show_draft();
+    set_static_text(screens[DRINK_UI_SETTINGS].status, latest.short_mode ? save_text[DRINK_SETTINGS_TEST_MODE] : "");
+    drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
+}
+
+/**
+ * @brief Send pings to test FIFO behavior and report any rejected enqueue.
+ * @param[in] burst True to enqueue nine messages without yielding to App.
+ */
+static void send_pings(bool burst)
+{
+    unsigned accepted = 0;
+    unsigned count = burst ? 9 : 1;
+    if (burst) vTaskSuspendAll();
+    for (unsigned i = 0; i < count; ++i) {
+        diag_event_t message = { .kind = DIAG_EVENT_PING, .sequence = ++sequence, .sent_us = esp_timer_get_time() };
+        if (xQueueSend(diag_events, &message, 0) == pdPASS) ++accepted;
+    }
+    if (burst) xTaskResumeAll();
+    lv_label_set_text_fmt(screens[DRINK_UI_DIAGNOSTIC].status, "Queued %u  Full %u", accepted, count - accepted);
+    ESP_LOGI(TAG, "diag queued=%u full=%u", accepted, count - accepted);
+}
+
+/**
+ * @brief Queue an App operation and wait for its acknowledgement where applicable.
+ * @param[in] kind Event kind to send.
+ * @param[in] now_us Monotonic time in microseconds.
+ */
+static void send_operation(diag_event_kind_t kind, int64_t now_us)
+{
+    lv_obj_t *status = screens[flow.page].status;
+    if (kind == DIAG_EVENT_CONFIRM && !confirm_guard_can_send(&confirmation_guard, now_us)) {
+        ESP_LOGI(TAG, "confirm blocked: pending or cooldown");
+        return;
+    }
+    if (kind == DIAG_EVENT_SAVE_SETTINGS && latest.short_mode) {
+        set_static_text(status, save_text[DRINK_SETTINGS_TEST_MODE]);
+        return;
+    }
+
+    diag_event_t message = {
+        .kind = kind,
+        .sequence = ++sequence,
+        .round = latest.drink.round,
+        .settings = draft,
+        .short_mode = kind == DIAG_EVENT_SHORT_MODE ? !latest.short_mode : latest.short_mode,
+        .sent_us = now_us,
+    };
+    if (xQueueSend(diag_events, &message, 0) != pdPASS) {
+        set_static_text(status, flow.page == DRINK_UI_DIAGNOSTIC ? "Queue full - retry" : "操作繁忙，请重试");
+        return;
+    }
+    switch (kind) {
+    case DIAG_EVENT_CONFIRM:
+        confirm_guard_sent(&confirmation_guard, message.sequence, now_us);
+        break;
+    case DIAG_EVENT_SAVE_SETTINGS:
+        save_pending = true;
+        save_sequence = message.sequence;
+        set_static_text(status, "正在保存");
+        break;
+    case DIAG_EVENT_SHORT_MODE:
+        mode_pending = true;
+        mode_sequence = message.sequence;
+        set_static_text(status, "Switching interval...");
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief Handle an independent short tap on a visible control.
+ * @param[in] event LVGL short-click event with the control identifier as user data.
+ */
+static void click_control(lv_event_t *event)
+{
+    if (flow.page != visible || latest.drink.round == 0 || mode_pending) return;
+    if (save_pending && flow.page == DRINK_UI_SETTINGS) return;
+    int64_t now_us = esp_timer_get_time();
+    int64_t now_ms = now_us / 1000;
+    flow.activity_ms = now_ms;
+    uintptr_t control = (uintptr_t)lv_event_get_user_data(event);
+    switch (control) {
+    case UI_OPEN_SETTINGS:
+        enter_settings(now_ms);
+        return;
+    case UI_BACK_CONTROLS:
+        drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
+        return;
+    case UI_OPEN_DIAGNOSTIC:
+        drink_ui_open(&flow, DRINK_UI_DIAGNOSTIC, now_ms);
+        return;
+    case UI_BACK_SETTINGS:
+        drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
+        return;
+    case UI_CONFIRM:
+        send_operation(DIAG_EVENT_CONFIRM, now_us);
+        return;
+    case UI_SNOOZE:
+        send_operation(DIAG_EVENT_SNOOZE, now_us);
+        return;
+    case UI_SAVE:
+        send_operation(DIAG_EVENT_SAVE_SETTINGS, now_us);
+        return;
+    case UI_SHORT_MODE:
+        send_operation(DIAG_EVENT_SHORT_MODE, now_us);
+        return;
+    case UI_PING:
+    case UI_BURST:
+        send_pings(control == UI_BURST);
+        return;
+    case UI_MINUS:
+        if (draft.interval_minutes > DRINK_SETTINGS_MIN_MINUTES)
+            draft.interval_minutes -= DRINK_SETTINGS_STEP_MINUTES;
+        break;
+    case UI_PLUS:
+        if (draft.interval_minutes < DRINK_SETTINGS_MAX_MINUTES)
+            draft.interval_minutes += DRINK_SETTINGS_STEP_MINUTES;
+        break;
+    case UI_STYLE_GENTLE:
+    case UI_STYLE_PLAYFUL:
+    case UI_STYLE_BRIEF:
+        draft.style = (drink_style_t)(control - UI_STYLE_GENTLE);
+        break;
+    default:
+        draft.interval_minutes = (uint8_t)(control - UI_MINUTES);
+        break;
+    }
+    show_draft();
+    set_static_text(screens[DRINK_UI_SETTINGS].status, latest.short_mode ? save_text[DRINK_SETTINGS_TEST_MODE] : "");
+}
+
+/**
+ * @brief Count a touch as activity and consume the press that opens the controls.
+ * @param[in] event LVGL pressed event.
+ */
+static void press(lv_event_t *event)
+{
+    (void)event;
+    if (flow.page != visible) return;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    flow.activity_ms = now_ms;
+    if (flow.page == DRINK_UI_HOME && latest.drink.round != 0) {
+        lv_indev_wait_release(lv_indev_get_act());
+        drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
+    }
+}
+
+/**
+ * @brief Make a one-line label centered in a fixed horizontal region.
+ * @param[in] parent Screen or control holding the label.
+ * @param[in] text Static initial text.
+ * @param[in] x Horizontal origin.
+ * @param[in] y Vertical origin.
+ * @param[in] width Region width in pixels.
+ * @param[in] font Font to use, or null to inherit it from the screen.
+ * @return The label.
+ */
+static lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y, int width, const lv_font_t *font)
+{
+    lv_obj_t *obj = lv_label_create(parent);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_width(obj, width);
+    lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
+    if (font != NULL) lv_obj_set_style_text_font(obj, font, 0);
+    lv_label_set_long_mode(obj, LV_LABEL_LONG_CLIP);
+    lv_label_set_text_static(obj, text);
+    return obj;
+}
+
+/**
+ * @brief Build a touch button with an optional primary style.
+ * @param[in] parent Screen holding the button.
+ * @param[in] text Static caption.
+ * @param[in] x Horizontal origin.
+ * @param[in] y Vertical origin.
+ * @param[in] width Width in pixels.
+ * @param[in] height Height in pixels.
+ * @param[in] control Callback identifier.
+ * @param[in] primary True for the emphasized action.
+ * @return The LVGL button.
+ */
+static lv_obj_t *button(lv_obj_t *parent, const char *text, int x, int y, int width, int height,
+                        uintptr_t control, bool primary)
+{
+    lv_obj_t *obj = lv_btn_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_size(obj, width, height);
+    lv_obj_set_style_radius(obj, 11, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(primary ? COLOR_PRIMARY : COLOR_BUTTON), 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(0xA6D8E9), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(0x98D2E4), LV_STATE_CHECKED);
+    if (primary) lv_obj_set_style_text_color(obj, lv_color_white(), 0);
+    lv_obj_set_style_text_color(obj, lv_color_hex(COLOR_INK), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(obj, press, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(obj, click_control, LV_EVENT_SHORT_CLICKED, (void *)control);
+    lv_obj_center(label(obj, text, 0, 0, width, NULL));
+    return obj;
+}
+
+/**
+ * @brief Start a non-scrollable page and set its context font.
+ * @param[in] page Page to initialize.
+ * @return The new or reused screen object.
+ */
+static lv_obj_t *make_screen(drink_ui_page_t page)
+{
+    lv_obj_t *root = page == DRINK_UI_HOME ? lv_scr_act() : lv_obj_create(NULL);
+    screens[page].root = root;
+    lv_obj_remove_style_all(root);
+    lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(root, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(root, lv_color_hex(COLOR_INK), 0);
+    lv_obj_set_style_text_font(root, page == DRINK_UI_DIAGNOSTIC ? LV_FONT_DEFAULT : &drink_font_zh, 0);
+    lv_obj_add_event_cb(root, press, LV_EVENT_PRESSED, NULL);
+    return root;
+}
+
+/**
+ * @brief Create the companionship and expanded control pages.
+ */
+static void create_home(void)
+{
+    screen_t *home = &screens[DRINK_UI_HOME];
+    make_screen(DRINK_UI_HOME);
+    label(home->root, "咕嘟", 0, 43, 240, NULL);
+    home->actor = gudu_create(home->root, 48, 82, 144, &home->pose);
+    home->time = label(home->root, "--:--", 0, 248, 240, NULL);
+    label(home->root, "轻触展开", 0, 284, 240, NULL);
+
+    screen_t *controls = &screens[DRINK_UI_CONTROLS];
+    make_screen(DRINK_UI_CONTROLS);
+    controls->actor = gudu_create(controls->root, 64, 27, 112, &controls->pose);
+    button(controls->root, "设置", 170, 11, 58, 42, UI_OPEN_SETTINGS, false);
+    controls->time = label(controls->root, "--:--", 0, 146, 240, &drink_font_clock);
+    confirmed_count = label(controls->root, "", 0, 196, 240, NULL);
+    controls->status = label(controls->root, "", 0, 222, 240, NULL);
+    button(controls->root, "已喝水", 16, 253, 208, 53, UI_CONFIRM, true);
+    home->mode = label(home->root, "", 0, 9, 240, NULL);
+    controls->mode = label(controls->root, "", 7, 9, 81, NULL);
+}
+
+/**
+ * @brief Create the settings editor and its compact expression preview.
+ */
+static void create_settings(void)
+{
+    screen_t *view = &screens[DRINK_UI_SETTINGS];
+    lv_obj_t *root = make_screen(DRINK_UI_SETTINGS);
+    label(root, "饮水间隔", 0, 5, 240, NULL);
+    button(root, "-5", 10, 30, 50, 39, UI_MINUS, false);
+    interval_label = label(root, "", 63, 38, 114, NULL);
+    button(root, "+5", 180, 30, 50, 39, UI_PLUS, false);
+
+    static const unsigned presets[] = {30, 45, 60, 75, 90, 120};
+    static const char *const minutes[] = {"30", "45", "60", "75", "90", "120"};
+    for (unsigned i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i)
+        button(root, minutes[i], 10 + (i % 3) * 75, 76 + (i / 3) * 34, 70, 30, UI_MINUTES + presets[i], false);
+    label(root, "提醒风格", 0, 146, 240, NULL);
+    style_button[DRINK_STYLE_GENTLE] = button(root, "温柔", 10, 173, 70, 34, UI_STYLE_GENTLE, false);
+    style_button[DRINK_STYLE_PLAYFUL] = button(root, "俏皮", 85, 173, 70, 34, UI_STYLE_PLAYFUL, false);
+    style_button[DRINK_STYLE_BRIEF] = button(root, "简洁", 160, 173, 70, 34, UI_STYLE_BRIEF, false);
+    view->actor = gudu_create(root, 15, 208, 47, &view->pose);
+    view->message = label(root, "", 64, 220, 166, NULL);
+    view->status = label(root, "", 0, 251, 240, NULL);
+    button(root, "返回", 10, 278, 70, 36, UI_BACK_CONTROLS, false);
+    button(root, "保存", 85, 278, 70, 36, UI_SAVE, true);
+    button(root, "诊断", 160, 278, 70, 36, UI_OPEN_DIAGNOSTIC, false);
+}
+
+/**
+ * @brief Create reminder, confirmation, and snooze pages.
+ */
+static void create_alerts(void)
+{
+    screen_t *reminder = &screens[DRINK_UI_REMINDER];
+    lv_obj_t *root = make_screen(DRINK_UI_REMINDER);
+    reminder->actor = gudu_create(root, 48, 13, 144, &reminder->pose);
+    reminder->mode = label(root, "", 7, 6, 81, NULL);
+    reminder->status = label(root, "", 0, 148, 240, NULL);
+    reminder->message = label(root, "", 8, 173, 224, NULL);
+    button(root, "已喝水", 16, 205, 208, 50, UI_CONFIRM, true);
+    lv_obj_t *snooze = button(root, daily_snooze_text, 16, 263, 208, 49, UI_SNOOZE, false);
+    snooze_label = lv_obj_get_child(snooze, 0);
+    snprintf(short_snooze_text, sizeof(short_snooze_text), "%d 秒后提醒", DIAG_SHORT_SNOOZE_SECONDS);
+
+    for (drink_ui_page_t page = DRINK_UI_CONFIRMED; page <= DRINK_UI_SNOOZED; ++page) {
+        screen_t *view = &screens[page];
+        root = make_screen(page);
+        view->actor = gudu_create(root, 48, 81, 144, &view->pose);
+        view->message = label(root, "", 0, 246, 240, NULL);
+        view->status = label(root, "", 0, 278, 240, NULL);
+        view->mode = label(root, "", 0, 9, 240, NULL);
+    }
+}
+
+/**
+ * @brief Show and log the touched background coordinate on the diagnostic page.
+ * @param[in] event LVGL pressed event with the coordinate label as user data.
+ */
+static void show_touch(lv_event_t *event)
+{
+    lv_point_t point;
+    lv_indev_get_point(lv_indev_get_act(), &point);
+    lv_label_set_text_fmt(lv_event_get_user_data(event), "X %d   Y %d", point.x, point.y);
+    ESP_LOGI(TAG, "diag touch x=%d y=%d", point.x, point.y);
+}
+
+/**
+ * @brief Apply a diagnostic slider change on the UI task.
+ * @param[in] event LVGL value change with the brightness label as user data.
+ */
+static void brightness_changed(lv_event_t *event)
+{
+    diagnostic_brightness = lv_slider_get_value(lv_event_get_target(event));
+    lv_label_set_text_fmt(lv_event_get_user_data(event), "Brightness %u%%", diagnostic_brightness);
+}
+
+/**
+ * @brief Create the resource, touch, display, and FIFO diagnostic page.
+ */
+static void create_diagnostics(void)
+{
+    screen_t *diag = &screens[DRINK_UI_DIAGNOSTIC];
+    lv_obj_t *root = make_screen(DRINK_UI_DIAGNOSTIC);
+    label(root, "M2.5 / DIAGNOSTICS", 0, 8, 240, NULL);
+    const uint32_t colors[] = {0xFF0000, 0x00FF00, 0x0000FF};
+    for (unsigned i = 0; i < sizeof(colors) / sizeof(colors[0]); ++i) {
+        lv_obj_t *strip = lv_obj_create(root);
+        lv_obj_remove_style_all(strip);
+        lv_obj_clear_flag(strip, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(strip, 24 + i * 66, 37);
+        lv_obj_set_size(strip, 60, 15);
+        lv_obj_set_style_bg_opa(strip, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(strip, lv_color_hex(colors[i]), 0);
+    }
+    button(root, "SEND", 12, 61, 104, 34, UI_PING, false);
+    button(root, "FILL", 124, 61, 104, 34, UI_BURST, false);
+    diag->status = label(root, "", 0, 100, 240, NULL);
+    diag_events_label = label(root, "", 0, 119, 240, NULL);
+    diag_timing = label(root, "", 0, 138, 240, NULL);
+    diag_stack = label(root, "UI ... App ...", 0, 159, 240, NULL);
+    lv_obj_t *coords = label(root, "Tap background", 0, 181, 240, NULL);
+    lv_obj_add_event_cb(root, show_touch, LV_EVENT_PRESSED, coords);
+
+    lv_obj_t *brightness = label(root, "Brightness 70%", 0, 205, 240, NULL);
+    lv_obj_t *slider = lv_slider_create(root);
+    lv_slider_set_range(slider, 10, 100);
+    lv_slider_set_value(slider, diagnostic_brightness, LV_ANIM_OFF);
+    lv_obj_set_pos(slider, 26, 235);
+    lv_obj_set_size(slider, 188, 13);
+    lv_obj_add_event_cb(slider, brightness_changed, LV_EVENT_VALUE_CHANGED, brightness);
+    lv_obj_t *test = button(root, "START 10s", 12, 270, 112, 38, UI_SHORT_MODE, true);
+    diag_short_label = lv_obj_get_child(test, 0);
+    button(root, "BACK", 134, 270, 94, 38, UI_BACK_SETTINGS, false);
+}
+
+/**
+ * @brief Refresh clocks and apply retained App acknowledgements.
+ * @param[in] received Latest full snapshot from the App queue.
+ * @param[in] now_us Monotonic time in microseconds.
+ */
+static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
+{
+    static const drink_fsm_snapshot_t empty;
+    bool mode_changed = latest.short_mode != received->short_mode;
+    bool processed = latest.processed != received->processed;
+    int64_t now_ms = now_us / 1000;
+    if (mode_changed) {
+        set_static_text(diag_short_label, received->short_mode ? "END 10s" : "START 10s");
+        set_static_text(screens[DRINK_UI_DIAGNOSTIC].status, "");
+        drink_ui_open(&flow, received->short_mode ? DRINK_UI_HOME : DRINK_UI_DIAGNOSTIC, now_ms);
+        set_static_text(screens[DRINK_UI_SETTINGS].status, "");
+        draft = received->settings;
+        show_draft();
+    }
+    if (mode_pending && received->last_sequence == mode_sequence) mode_pending = false;
+
+    drink_ui_sync(&flow, mode_changed ? &empty : &latest.drink, &received->drink, now_ms);
+    latest = *received;
+    if (save_pending && latest.has_save_result && latest.save_sequence == save_sequence) {
+        save_pending = false;
+        set_static_text(screens[DRINK_UI_SETTINGS].status, save_text[latest.save_result]);
+        if (flow.page == DRINK_UI_SETTINGS) flow.activity_ms = now_ms;
+    }
+    if (latest.has_confirm_result && confirm_guard_acknowledge(&confirmation_guard, latest.confirm_sequence) &&
+        latest.confirm_result != DRINK_FSM_OK && screens[flow.page].status != NULL) {
+        set_static_text(screens[flow.page].status, "请再点一次");
+    }
+
+    int64_t left_ms = latest.drink.next_reminder_ms - now_ms;
+    unsigned left = left_ms > 0 ? (unsigned)((left_ms + 999) / 1000) : 0;
+    const char *phase = latest.drink.phase == DRINK_FSM_COUNTING ? "COUNT" :
+                        latest.drink.phase == DRINK_FSM_REMINDING ? "ALERT" : "SNOOZE";
+    lv_label_set_text_fmt(diag_timing, "%s R%llu  N%llu  %us", phase, (unsigned long long)latest.drink.round,
+                         (unsigned long long)latest.drink.confirmed_count, left);
+    lv_label_set_text_fmt(diag_events_label, "T %lus  Done %lu  Seq %lu", (unsigned long)latest.seconds,
+                         (unsigned long)latest.processed, (unsigned long)latest.last_sequence);
+    lv_label_set_text_fmt(confirmed_count, "本次已喝 %llu 次", (unsigned long long)latest.drink.confirmed_count);
+    if (processed) ESP_LOGI(TAG, "applied seq=%lu total_us=%lld", (unsigned long)latest.last_sequence,
+                            (long long)(now_us - latest.sent_us));
+}
+
+/**
+ * @brief Load the selected page and isolate a touch that started on the old page.
+ * @param[in] pointer The board's registered LVGL pointer input.
+ */
+static void show_page(lv_indev_t *pointer)
+{
+    if (visible == flow.page) return;
+    if (pointer->proc.state == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(pointer);
+    visible = flow.page;
+    if ((visible == DRINK_UI_CONTROLS || visible == DRINK_UI_REMINDER) && screens[visible].status != NULL)
+        set_static_text(screens[visible].status, "");
+    lv_scr_load(screens[visible].root);
+    ESP_LOGI(TAG, "page=%d round=%llu test=%d", visible, (unsigned long long)latest.drink.round, latest.short_mode);
+}
+
+/**
+ * @brief Draw the active clock and screen-specific text.
+ * @param[in] now_ms Monotonic time in milliseconds.
+ */
+static void update_text(int64_t now_ms)
+{
+    screen_t *view = &screens[visible];
+    if (view->mode != NULL) set_static_text(view->mode, latest.short_mode ? "10 秒测试" : "");
+    if (view->time != NULL && latest.drink.round != 0) {
+        int64_t remaining = latest.drink.next_reminder_ms - now_ms;
+        unsigned seconds = remaining > 0 ? (unsigned)((remaining + 999) / 1000) : 0;
+        char time[24];
+        const char *format = (visible == DRINK_UI_HOME && latest.drink.phase == DRINK_FSM_SNOOZED) ?
+                             "推迟 %02u:%02u" : "%02u:%02u";
+        snprintf(time, sizeof(time), format, seconds / 60, seconds % 60);
+        if (strcmp(lv_label_get_text(view->time), time) != 0) lv_label_set_text(view->time, time);
+    }
+    switch (visible) {
+    case DRINK_UI_REMINDER:
+        set_static_text(snooze_label, latest.short_mode ? short_snooze_text : daily_snooze_text);
+        set_static_text(view->message, reminder_text[latest.settings.style][drink_ui_reminder_tier(&latest.drink)]);
+        break;
+    case DRINK_UI_SNOOZED:
+        set_static_text(view->message, latest.short_mode ? short_snooze_text : snooze_text[latest.settings.style]);
+        break;
+    case DRINK_UI_CONFIRMED:
+        set_static_text(view->message, confirm_text[latest.settings.style]);
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief Compute a triangular motion segment from elapsed time.
+ * @param[in] elapsed Elapsed milliseconds since animation start.
+ * @param[in] start Millisecond at which motion begins.
+ * @param[in] peak Millisecond at which the maximum is reached.
+ * @param[in] end Millisecond at which the offset returns to zero.
+ * @param[in] height Maximum displacement in actor units.
+ * @return Current displacement in actor units.
+ */
+static int motion(int elapsed, int start, int peak, int end, int height)
+{
+    if (elapsed <= start || elapsed >= end) return 0;
+    if (elapsed <= peak) return height * (elapsed - start) / (peak - start);
+    return height * (end - elapsed) / (end - peak);
+}
+
+/**
+ * @brief Advance the active character by one frame on the UI task.
+ * @param[in] now_ms Current monotonic milliseconds.
+ */
+static void animate(int64_t now_ms)
+{
+    screen_t *view = &screens[visible];
+    if (view->actor == NULL || visible == DRINK_UI_SETTINGS) return;
+    gudu_pose_t pose = {.fullness = (int)drink_ui_fill(&flow, &latest.drink)};
+    pose.breath = motion(now_ms % 3000, 0, 1500, 3000, 2);
+    int64_t blink_cycle = now_ms / 5400;
+    int64_t blink_start = 1600 + ((blink_cycle * 719) % 3500);
+    pose.blink = now_ms % 5400 >= blink_start && now_ms % 5400 < blink_start + 230;
+    if (visible == DRINK_UI_REMINDER) {
+        static const gudu_face_t faces[] = {GUDU_SMILE, GUDU_TILT, GUDU_WINK, GUDU_CONCERNED};
+        pose.face = faces[drink_ui_reminder_tier(&latest.drink)];
+    } else if (visible == DRINK_UI_CONFIRMED) {
+        int elapsed = (int)(now_ms - latest.drink.last_confirm_ms);
+        int rise = elapsed < 350 ? elapsed : 350;
+        pose = (gudu_pose_t){
+            .fullness = (int)flow.feedback_fill + (100 - (int)flow.feedback_fill) * rise / 350,
+            .face = GUDU_HAPPY,
+            .lift = motion(elapsed, 350, 650, 950, 19) + motion(elapsed, 970, 1200, 1450, 9),
+        };
+    } else if (visible == DRINK_UI_SNOOZED) {
+        int elapsed = (int)(now_ms - latest.drink.last_snooze_ms);
+        pose = (gudu_pose_t){
+            .fullness = (int)flow.feedback_fill,
+            .face = GUDU_NOD,
+            .nod = motion(elapsed, 0, 320, DRINK_UI_NOD_MS, 12),
+        };
+    }
+    gudu_update(view->actor, &view->pose, pose);
+}
+
+/**
+ * @brief Apply brightness for the displayed page and the current App reminder window.
+ */
+static void update_backlight(void)
+{
+    unsigned target = 35;
+    switch (visible) {
+    case DRINK_UI_REMINDER:
+        target = latest.drink.bright ? 100 : 35;
+        break;
+    case DRINK_UI_DIAGNOSTIC:
+        target = diagnostic_brightness;
+        break;
+    case DRINK_UI_HOME:
+        break;
+    default:
+        target = 70;
+        break;
+    }
+    if (LCD_Backlight == 0 || target == LCD_Backlight) return;
+    LCD_Backlight = (uint8_t)target;
+    Set_Backlight(LCD_Backlight);
+    ESP_LOGI(TAG, "backlight=%u", target);
+}
+
+/**
+ * @brief Update the stack display and log periodic low-water marks.
+ * @param[in] periodic True when a serial memory sample is due.
+ */
+static void report_memory(bool periodic)
+{
+    unsigned ui_free = uxTaskGetStackHighWaterMark(NULL);
+    unsigned ui_peak = DRINK_UI_STACK_BYTES - ui_free;
+    unsigned app_peak = latest.app_stack_free ? DRINK_APP_STACK_BYTES - latest.app_stack_free : 0;
+    lv_label_set_text_fmt(diag_stack, "UI %u/%u  App %u/%u B", ui_peak, DRINK_UI_STACK_BYTES,
+                          app_peak, DRINK_APP_STACK_BYTES);
+    if (!periodic) return;
+    lv_mem_monitor_t pool;
+    lv_mem_monitor(&pool);
+    ESP_LOGI(TAG, "bytes: internal_min=%zu dma_largest=%zu psram_min=%zu lvgl_peak=%zu lvgl_largest=%zu "
+             "ui_stack_min=%u ui_stack_peak=%u/%u app_stack_min=%u app_stack_peak=%u/%u",
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), (size_t)pool.max_used, (size_t)pool.free_biggest_size,
+             ui_free, ui_peak, DRINK_UI_STACK_BYTES, latest.app_stack_free, app_peak, DRINK_APP_STACK_BYTES);
+}
+
+/**
+ * @brief Initialize LVGL and run the UI, consuming App snapshots before input.
+ * @param[in] arg Unused task argument.
+ */
+void drink_ui_task(void *arg)
+{
+    (void)arg;
+    LVGL_Init();
+    lv_indev_t *pointer = lv_indev_get_next(NULL);
+    create_home();
+    create_settings();
+    create_alerts();
+    create_diagnostics();
+    int64_t next_power = 0;
+    int64_t next_sample = 0;
+    int64_t next_report = 0;
+    int64_t next_frame = 0;
+    int64_t next_text = 0;
+    for (;;) {
+        diag_snapshot_t received;
+        bool has_snapshot = xQueueReceive(diag_latest, &received, 0) == pdTRUE;
+        int64_t now_us = esp_timer_get_time();
+        int64_t now_ms = now_us / 1000;
+        if (has_snapshot) apply_snapshot(&received, now_us);
+        drink_ui_tick(&flow, &latest.drink, now_ms, save_pending);
+        bool page_changed = visible != flow.page;
+        show_page(pointer);
+        update_backlight();
+        if (page_changed || has_snapshot || now_ms >= next_text) {
+            update_text(now_ms);
+            next_text = now_ms + 200;
+        }
+        if (page_changed || now_ms >= next_frame) {
+            animate(now_ms);
+            next_frame = now_ms + (visible >= DRINK_UI_CONFIRMED ? 50 : 100);
+        }
+        lv_timer_handler();
+        if (now_ms >= next_power) {
+            PWR_Loop();
+            next_power = now_ms + 100;
+        }
+        if (now_ms >= next_sample) {
+            report_memory(now_ms >= next_report);
+            next_sample = now_ms + 1000;
+            if (now_ms >= next_report) next_report = now_ms + 10000;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
