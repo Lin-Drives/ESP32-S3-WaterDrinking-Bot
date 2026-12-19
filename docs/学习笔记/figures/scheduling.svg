@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="827" viewBox="0 0 1080 827" font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif"><title>02    抢占、时间片轮转与任务饥饿</title><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#465f73"/></marker></defs>
+<rect x="0" y="0" width="1080" height="827" rx="0" fill="#f4f7fa" stroke="none"/>
+<text x="30" y="44" font-size="30" font-weight="700" text-anchor="start" fill="#142f46">02    抢占、时间片轮转与任务饥饿</text>
+<text x="30" y="78" font-size="20" font-weight="500" text-anchor="start" fill="#465f73">同一核，开启抢占与时间片，省略中断和其他系统任务。示意时间轴，非实测。</text>
+<rect x="22" y="100" width="1036" height="222" rx="9" fill="#fff" stroke="none"/>
+<text x="44" y="136" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">A    不同优先级  /  点击在第 6 ms 唤醒 App</text>
+<text x="198" y="168" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">0 ms</text>
+<path d="M198 176v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="402" y="168" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">10 ms</text>
+<path d="M402 176v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="606" y="168" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">20 ms</text>
+<path d="M606 176v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="810" y="168" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">30 ms</text>
+<path d="M810 176v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="1014" y="168" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">40 ms</text>
+<path d="M1014 176v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="44" y="208" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">App   P3</text>
+<rect x="198" y="180" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="256" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">UI      P2</text>
+<rect x="198" y="228" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="303" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">6 ms 发送确认并抢占，9 ms 发布快照后再次阻塞。UI 随即恢复，两个切换都发生在 Tick 之间。</text>
+<rect x="198" y="180" width="122.39999999999999" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="259.2" y="206" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">等消息</text>
+<rect x="320.4" y="180" width="61.199999999999996" height="38" rx="3" fill="#00766b" stroke="none"/>
+<text x="351" y="206" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">计数</text>
+<rect x="381.6" y="180" width="632.4" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="697.8" y="206" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">阻塞等待下一条消息</text>
+<rect x="198" y="228" width="122.39999999999999" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="259.2" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">处理点击</text>
+<rect x="381.6" y="228" width="122.39999999999999" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="442.8" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">恢复执行</text>
+<rect x="504" y="228" width="102" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="555" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">延时</text>
+<rect x="606" y="228" width="102" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="657" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">刷新</text>
+<rect x="708" y="228" width="102" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="759" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">延时</text>
+<rect x="810" y="228" width="102" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="861" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">刷新</text>
+<rect x="912" y="228" width="102" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="963" y="254" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">延时</text>
+<path d="M320 228V220" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M382 218V227" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="22" y="336" width="1036" height="222" rx="9" fill="#fff" stroke="none"/>
+<text x="44" y="372" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">B    相同优先级  /  两个任务持续就绪</text>
+<text x="198" y="404" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">0 ms</text>
+<path d="M198 412v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="402" y="404" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">10 ms</text>
+<path d="M402 412v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="606" y="404" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">20 ms</text>
+<path d="M606 412v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="810" y="404" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">30 ms</text>
+<path d="M810 412v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="1014" y="404" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">40 ms</text>
+<path d="M1014 412v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="44" y="444" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">任务 A   P2</text>
+<rect x="198" y="416" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="492" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">任务 B   P2</text>
+<rect x="198" y="464" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="539" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">每 10 ms 到达一次 Tick。只有这两个同优先级任务竞争该核时，示例中两者轮流执行。</text>
+<rect x="198" y="416" width="204" height="38" rx="3" fill="#00766b" stroke="none"/>
+<text x="300" y="442" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">A 运行</text>
+<rect x="198" y="464" width="204" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="300" y="490" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">就绪等待</text>
+<rect x="402" y="464" width="204" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="504" y="490" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">B 运行</text>
+<rect x="402" y="416" width="204" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="504" y="442" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">就绪等待</text>
+<rect x="606" y="416" width="204" height="38" rx="3" fill="#00766b" stroke="none"/>
+<text x="708" y="442" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">A 运行</text>
+<rect x="606" y="464" width="204" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="708" y="490" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">就绪等待</text>
+<rect x="810" y="464" width="204" height="38" rx="3" fill="#2259a7" stroke="none"/>
+<text x="912" y="490" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">B 运行</text>
+<rect x="810" y="416" width="204" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="912" y="442" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">就绪等待</text>
+<rect x="22" y="572" width="1036" height="222" rx="9" fill="#fff" stroke="none"/>
+<text x="44" y="608" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">C    不同优先级  /  App 在空队列上忙轮询</text>
+<text x="198" y="640" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">0 ms</text>
+<path d="M198 648v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="402" y="640" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">10 ms</text>
+<path d="M402 648v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="606" y="640" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">20 ms</text>
+<path d="M606 648v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="810" y="640" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">30 ms</text>
+<path d="M810 648v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="1014" y="640" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">40 ms</text>
+<path d="M1014 648v94" stroke="#aabcc9" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+<text x="44" y="680" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">App   P3</text>
+<rect x="198" y="652" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="728" font-size="20" font-weight="600" text-anchor="start" fill="#142f46">UI      P2</text>
+<rect x="198" y="700" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="44" y="775" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">Tick 依然到来。只要 App 始终就绪，低优先级 UI 就拿不到该核，触摸与表情更新停滞。</text>
+<rect x="198" y="652" width="204" height="38" rx="3" fill="#b44326" stroke="none"/>
+<text x="300" y="678" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">持续轮询</text>
+<rect x="402" y="652" width="204" height="38" rx="3" fill="#b44326" stroke="none"/>
+<text x="504" y="678" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">持续轮询</text>
+<rect x="606" y="652" width="204" height="38" rx="3" fill="#b44326" stroke="none"/>
+<text x="708" y="678" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">持续轮询</text>
+<rect x="810" y="652" width="204" height="38" rx="3" fill="#b44326" stroke="none"/>
+<text x="912" y="678" font-size="18" font-weight="500" text-anchor="middle" fill="#fff">持续轮询</text>
+<rect x="198" y="700" width="816" height="38" rx="3" fill="#e9eff4" stroke="none"/>
+<text x="606" y="726" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">已就绪，始终未运行</text>
+</svg>

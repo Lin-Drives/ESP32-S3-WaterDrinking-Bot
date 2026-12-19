@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="588" viewBox="0 0 1080 588" font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif"><title>03    模块按职责分层，任务按执行上下文划分</title><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#465f73"/></marker></defs>
+<rect x="0" y="0" width="1080" height="588" rx="0" fill="#f4f7fa" stroke="none"/>
+<text x="30" y="44" font-size="30" font-weight="700" text-anchor="start" fill="#142f46">03    模块按职责分层，任务按执行上下文划分</text>
+<text x="30" y="78" font-size="20" font-weight="500" text-anchor="start" fill="#465f73">从上往下看依赖，沿水平方向看通信。虚线框标出各任务负责的模块。</text>
+<rect x="30" y="110" width="390" height="332" rx="14" stroke="#2259a7" stroke-width="2" stroke-dasharray="7 5" fill="white"/><text x="225" y="145" font-size="24" font-weight="700" text-anchor="middle" fill="#2259a7">UI Task   ·   界面</text>
+<rect x="660" y="110" width="390" height="332" rx="14" stroke="#00766b" stroke-width="2" stroke-dasharray="7 5" fill="white"/><text x="855" y="145" font-size="24" font-weight="700" text-anchor="middle" fill="#00766b">App Task   ·   业务</text>
+<rect x="49" y="168" width="352" height="58" rx="9" fill="#2259a7" stroke="none"/>
+<text x="225" y="204" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">页面与交互  /  设置草稿、表情</text>
+<rect x="679" y="168" width="352" height="58" rx="9" fill="#00766b" stroke="none"/>
+<text x="855" y="204" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">业务协调  /  调用纯 C 状态机</text>
+<path d="M225 226v35" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M855 226v35" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="49" y="263" width="352" height="58" rx="9" fill="#2259a7" stroke="none"/>
+<text x="225" y="299" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">LVGL  /  输入回调、控件刷新</text>
+<rect x="679" y="263" width="352" height="58" rx="9" fill="#00766b" stroke="none"/>
+<text x="855" y="299" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">时间服务  /  设置存储</text>
+<path d="M225 321v35" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M855 321v35" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="49" y="358" width="352" height="58" rx="9" fill="#2259a7" stroke="none"/>
+<text x="225" y="394" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">CST328  ·  ST7789  ·  背光</text>
+<rect x="679" y="358" width="352" height="58" rx="9" fill="#00766b" stroke="none"/>
+<text x="855" y="394" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">esp_timer  ·  NVS</text>
+<path d="M401 187H677" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<text x="540" y="171" font-size="20" font-weight="500" text-anchor="middle" fill="#2259a7">操作事件 →</text>
+<path d="M679 212H403" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<text x="540" y="244" font-size="20" font-weight="500" text-anchor="middle" fill="#00766b">← 业务快照</text>
+<path d="M225 416V467" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M855 416V467" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="30" y="469" width="1020" height="56" rx="9" fill="#142f46" stroke="none"/>
+<text x="540" y="504" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">ESP-IDF   /   FreeRTOS      ·      两个应用任务可在同一核调度</text>
+<text x="540" y="562" font-size="20" font-weight="500" text-anchor="middle" fill="#465f73">换屏幕时保留计时规则。测试业务时，直接给纯 C 状态机传入事件和模拟时间。</text>
+</svg>

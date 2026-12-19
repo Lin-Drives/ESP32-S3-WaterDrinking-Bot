@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="666" viewBox="0 0 1080 666" font-family="Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif"><title>01    同一次「已喝水」，四种组织方式</title><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#465f73"/></marker></defs>
+<rect x="0" y="0" width="1080" height="666" rx="0" fill="#f4f7fa" stroke="none"/>
+<text x="30" y="44" font-size="30" font-weight="700" text-anchor="start" fill="#142f46">01    同一次「已喝水」，四种组织方式</text>
+<text x="30" y="78" font-size="20" font-weight="500" text-anchor="start" fill="#465f73">蓝色代表界面，绿色代表业务。沿箭头看谁发起操作、谁修改记录、谁收到结果。</text>
+<rect x="22" y="102" width="508" height="264" rx="14" fill="#fff" stroke="#d5e0ea"/>
+<text x="44" y="142" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">A    单任务 · 顺序调用</text>
+<text x="44" y="341" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">调用最直接。一个函数阻塞，整轮都要等。</text>
+<g transform="translate(22 102)">
+<text x="254" y="85" font-size="19" font-weight="500" text-anchor="middle" fill="#465f73">同一任务内循环执行</text>
+<rect x="24" y="108" width="120" height="50" rx="9" fill="#2259a7" stroke="none"/>
+<text x="84" y="140" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">读按钮</text>
+<rect x="194" y="108" width="120" height="50" rx="9" fill="#00766b" stroke="none"/>
+<text x="254" y="140" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">记录 +1</text>
+<rect x="364" y="108" width="120" height="50" rx="9" fill="#2259a7" stroke="none"/>
+<text x="424" y="140" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">刷新 UI</text>
+<path d="M144 133H192" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M314 133H362" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M424 158V187H84V160" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+</g>
+<rect x="550" y="102" width="508" height="264" rx="14" fill="#fff" stroke="#d5e0ea"/>
+<text x="572" y="142" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">B    双任务 · 共享内存</text>
+<text x="572" y="341" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">锁内复制完整状态，解锁后再绘制。</text>
+<g transform="translate(550 102)">
+<rect x="21" y="109" width="108" height="50" rx="9" fill="#2259a7" stroke="none"/>
+<text x="75" y="141" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">UI 任务</text>
+<rect x="379" y="109" width="108" height="50" rx="9" fill="#00766b" stroke="none"/>
+<text x="433" y="141" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">App 任务</text>
+<rect x="181" y="95" width="146" height="78" rx="9" fill="#142f46" stroke="none"/>
+<text x="254" y="141" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">共享数据</text>
+<path d="M129 119H179" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M327 119H377" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M379 150H329" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M181 150H131" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<text x="155" y="95" font-size="18" font-weight="500" text-anchor="middle" fill="#142f46">请求</text>
+<text x="353" y="95" font-size="18" font-weight="500" text-anchor="middle" fill="#142f46">读取</text>
+<text x="353" y="183" font-size="18" font-weight="500" text-anchor="middle" fill="#142f46">写回</text>
+<text x="155" y="183" font-size="18" font-weight="500" text-anchor="middle" fill="#142f46">读取</text>
+<text x="254" y="202" font-size="18" font-weight="500" text-anchor="middle" fill="#465f73">Mutex 保护</text>
+</g>
+<rect x="22" y="382" width="508" height="264" rx="14" fill="#e1f4ef" stroke="#00766b"/>
+<text x="44" y="422" font-size="24" font-weight="700" text-anchor="start" fill="#00766b">C    双任务 · 消息队列     ✓ MVP</text>
+<text x="44" y="621" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">事件按序处理，界面只取最新完整快照。</text>
+<g transform="translate(22 382)">
+<rect x="22" y="97" width="110" height="82" rx="9" fill="#2259a7" stroke="none"/>
+<text x="77" y="145" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">UI 任务</text>
+<rect x="376" y="97" width="110" height="82" rx="9" fill="#00766b" stroke="none"/>
+<text x="431" y="145" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">App 任务</text>
+<path d="M132 112H374" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<path d="M376 163H134" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<text x="254" y="97" font-size="20" font-weight="500" text-anchor="middle" fill="#2259a7">确认事件 · FIFO</text>
+<text x="254" y="193" font-size="20" font-weight="500" text-anchor="middle" fill="#00766b">次数与剩余时间 · 覆盖</text>
+</g>
+<rect x="550" y="382" width="508" height="264" rx="14" fill="#fff" stroke="#d5e0ea"/>
+<text x="572" y="422" font-size="24" font-weight="700" text-anchor="start" fill="#142f46">D    发布订阅 · 一次通知多方</text>
+<text x="572" y="621" font-size="19" font-weight="500" text-anchor="start" fill="#465f73">每个订阅者都能收到同一条饮水记录。</text>
+<g transform="translate(550 382)">
+<rect x="22" y="111" width="105" height="50" rx="9" fill="#00766b" stroke="none"/>
+<text x="74.5" y="143" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">App</text>
+<rect x="179" y="111" width="130" height="50" rx="9" fill="#142f46" stroke="none"/>
+<text x="244" y="143" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">事件总线</text>
+<path d="M127 136H177" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="381" y="62" width="104" height="42" rx="9" fill="#2259a7" stroke="none"/>
+<text x="433" y="90" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">UI</text>
+<path d="M309 136H345V83H379" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="381" y="116" width="104" height="42" rx="9" fill="#465f73" stroke="none"/>
+<text x="433" y="144" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">音频</text>
+<path d="M309 136H345V137H379" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+<rect x="381" y="170" width="104" height="42" rx="9" fill="#465f73" stroke="none"/>
+<text x="433" y="198" font-size="20" font-weight="600" text-anchor="middle" fill="#fff">同步</text>
+<path d="M309 136H345V191H379" stroke="#465f73" stroke-width="2" stroke-dasharray="none" fill="none" marker-end="url(#tip)"/>
+</g>
+</svg>
