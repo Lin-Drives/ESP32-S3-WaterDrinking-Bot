@@ -23,6 +23,9 @@ static bool queue_full;
 static uint8_t pwm;
 static diag_snapshot_t backend;
 static drink_fsm_t fsm;
+static int64_t input_edge_us;
+static lvgl_probe_mark_t refresh_mark;
+static lvgl_probe_sample_t completed_refresh;
 
 QueueHandle_t diag_events;
 QueueHandle_t diag_latest;
@@ -40,6 +43,11 @@ static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixe
     for (int y = area->y1; y <= area->y2; ++y) {
         for (int x = area->x1; x <= area->x2; ++x) panel[y][x] = *pixels++;
     }
+    if (lv_disp_flush_is_last(driver) &&
+        (refresh_mark.page_us || refresh_mark.motion || refresh_mark.stress)) {
+        completed_refresh = (lvgl_probe_sample_t){.mark = refresh_mark, .complete_us = clock_ms * 1000};
+        refresh_mark = (lvgl_probe_mark_t){0};
+    }
     lv_disp_flush_ready(driver);
 }
 
@@ -52,6 +60,39 @@ static void read_pointer(lv_indev_drv_t *driver, lv_indev_data_t *data)
 {
     (void)driver;
     *data = touch;
+}
+
+/**
+ * @brief Return the last injected input edge timestamp.
+ * @return Simulated microseconds, or zero before the first edge.
+ */
+int64_t lvgl_probe_touch_edge(void) { return input_edge_us; }
+
+/**
+ * @brief Tag the virtual display's next flush.
+ * @param[in] mark Timing and pose data.
+ */
+void lvgl_probe_mark(lvgl_probe_mark_t mark)
+{
+    if (mark.page_us) {
+        refresh_mark = mark;
+    } else {
+        refresh_mark.motion = mark.motion;
+        refresh_mark.motion_start_ms = mark.motion_start_ms;
+    }
+}
+
+/**
+ * @brief Read the virtual display's completed refresh.
+ * @param[out] sample Latest refresh when available.
+ * @return True if a refresh was copied.
+ */
+bool lvgl_probe_read(lvgl_probe_sample_t *sample)
+{
+    if (completed_refresh.complete_us == 0) return false;
+    *sample = completed_refresh;
+    completed_refresh.complete_us = 0;
+    return true;
 }
 
 /** @brief Register the host display and simulated pointer. */
@@ -163,6 +204,13 @@ size_t heap_caps_get_minimum_free_size(uint32_t caps) { (void)caps; return 20000
 size_t heap_caps_get_largest_free_block(uint32_t caps) { (void)caps; return 100000; }
 
 /**
+ * @brief Return a fixed synthetic value for current free space.
+ * @param[in] caps Heap capability flags.
+ * @return Fixture bytes.
+ */
+size_t heap_caps_get_free_size(uint32_t caps) { (void)caps; return 200000; }
+
+/**
  * @brief Run one UI frame after moving time and publishing a fresh App snapshot.
  * @param[in] elapsed Milliseconds since the previous frame.
  */
@@ -174,11 +222,13 @@ static void frame(unsigned elapsed)
     drink_fsm_snapshot(&fsm, &backend.drink);
     apply_snapshot(&backend, esp_timer_get_time());
     drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending);
+    run_stress(clock_ms);
     show_page(input);
     update_backlight();
     update_text(clock_ms);
     animate(clock_ms);
     lv_timer_handler();
+    read_display_probe();
 }
 
 /**
@@ -189,6 +239,7 @@ static void frame(unsigned elapsed)
  */
 static void contact(int x, int y, lv_indev_state_t state)
 {
+    if (state != touch.state) input_edge_us = (clock_ms + 35) * 1000;
     touch = (lv_indev_data_t){ .state = state, .point = {x, y} };
     frame(35);
     frame(35);
@@ -281,6 +332,13 @@ static void save_screen(const char *name)
  */
 int main(void)
 {
+    /* A 10 ms UI tick can land just past the nominal apex. Keep it a distinct pose. */
+    for (int jitter = 0; jitter < 10; ++jitter) {
+        int before = motion(280 + jitter, 0, 320, DRINK_UI_NOD_MS, 12);
+        int apex = motion(320 + jitter, 0, 320, DRINK_UI_NOD_MS, 12);
+        int after = motion(360 + jitter, 0, 320, DRINK_UI_NOD_MS, 12);
+        assert(before < apex && after < apex);
+    }
     LVGL_Init();
     create_home();
     create_settings();
@@ -414,6 +472,20 @@ int main(void)
     assert(pwm > 70);
     tap(60, 75);
     assert(command.kind == DIAG_EVENT_PING);
+    unsigned before_stress = sends;
+    lv_mem_monitor_t before_pool;
+    lv_mem_monitor(&before_pool);
+    tap(192, 185);
+    assert(stress.active);
+    while (stress.active) frame(STRESS_STEP_MS);
+    assert(stress.issued == STRESS_SWITCHES && stress.drawn == STRESS_SWITCHES);
+    assert(visible == DRINK_UI_DIAGNOSTIC && sends == before_stress);
+    lv_mem_monitor_t after_pool;
+    lv_mem_monitor(&after_pool);
+    printf("drink_ui stress: %u transitions, LVGL used %zu -> %zu B, largest %zu -> %zu B\n",
+           stress.drawn, (size_t)(before_pool.total_size - before_pool.free_size),
+           (size_t)(after_pool.total_size - after_pool.free_size),
+           (size_t)before_pool.free_biggest_size, (size_t)after_pool.free_biggest_size);
     tap(64, 288);
     assert(command.kind == DIAG_EVENT_SHORT_MODE && command.short_mode && mode_pending);
     drink_fsm_t daily = fsm;
@@ -423,6 +495,11 @@ int main(void)
     frame(35);
     assert(visible == DRINK_UI_HOME && !mode_pending);
     assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
+    tap(120, 220);
+    tap(200, 28);
+    tap(205, 49);
+    tap(120, 190);
+    assert(draft.interval_minutes == 55 && draft.style == DRINK_STYLE_PLAYFUL);
     at(latest.drink.next_reminder_ms);
     assert(visible == DRINK_UI_REMINDER && pwm == 100);
     assert(strcmp(lv_label_get_text(snooze_label), "15 秒后提醒") == 0);
@@ -433,20 +510,27 @@ int main(void)
     assert(strcmp(lv_label_get_text(screens[visible].message), "15 秒后提醒") == 0);
     assert(latest.drink.next_reminder_ms - latest.drink.last_snooze_ms == 15000);
     at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55 && draft.style == DRINK_STYLE_PLAYFUL);
     at(latest.drink.next_reminder_ms - 1);
-    assert(visible == DRINK_UI_HOME && pwm == 35 && latest.drink.phase == DRINK_FSM_SNOOZED);
+    assert(visible == DRINK_UI_SETTINGS && latest.drink.phase == DRINK_FSM_SNOOZED);
     for (unsigned round = 1; round <= 2; ++round) {
         at(latest.drink.next_reminder_ms);
         assert(visible == DRINK_UI_REMINDER && pwm == 100 && latest.drink.confirmed_count == round - 1);
+        unsigned before_confirm = sends;
+        contact(120, 228, LV_INDEV_STATE_PRESSED);
+        frame(550);
+        contact(120, 228, LV_INDEV_STATE_RELEASED);
+        assert(sends == before_confirm && visible == DRINK_UI_REMINDER);
         tap(120, 228);
         assert(command.kind == DIAG_EVENT_CONFIRM && command.short_mode);
         accept_drink_command();
         assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == round);
+        tap(120, 228);
+        tap(120, 228);
+        assert(sends == before_confirm + 1);
         at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
-        assert(visible == DRINK_UI_HOME);
+        assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
     }
-    tap(120, 220);
-    tap(200, 28);
     unsigned before = sends;
     tap(120, 294);
     assert(sends == before && strcmp(lv_label_get_text(screens[visible].status), "测试中不可保存") == 0);

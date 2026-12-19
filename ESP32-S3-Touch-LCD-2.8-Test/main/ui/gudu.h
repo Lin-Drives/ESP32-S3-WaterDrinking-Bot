@@ -43,8 +43,9 @@ lv_obj_t *gudu_create(lv_obj_t *parent, int x, int y, int size, gudu_pose_t *pos
  * @param[in] actor Drawing object created by gudu_create().
  * @param[in,out] previous Stored pose used by the drawing callback.
  * @param[in] pose New pose in the 144 by 144 character coordinate system.
+ * @return True if the appearance changed and a redraw was requested.
  */
-void gudu_update(lv_obj_t *actor, gudu_pose_t *previous, gudu_pose_t pose);
+bool gudu_update(lv_obj_t *actor, gudu_pose_t *previous, gudu_pose_t pose);
 
 #ifdef __cplusplus
 }

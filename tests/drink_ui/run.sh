@@ -16,7 +16,7 @@ cd "$lvgl"
 set -- $(find src -name '*.c' -print)
 ${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_MEM_SIZE=49152 \
   -I "$lvgl" -I "$project/main/ui" -I "$project/main/app" -I "$tests" \
-  -I "$root/tests/drink_settings" -I "$tmp" \
+  -I "$root/tests/drink_settings" -I "$tmp" -I "$project/main/LVGL_Driver" \
   "$tests/test_drink_ui.c" "$project/main/ui/drink_ui_flow.c" "$project/main/ui/gudu.c" \
   "$project/main/ui/drink_font.c" "$project/main/app/drink_fsm.c" "$project/main/app/confirm_guard.c" \
   "$@" -o "$tmp/test"

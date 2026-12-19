@@ -19,7 +19,7 @@
 - 项目自主编写的每个 `.c`、`.h` 文件都要有英文文件头，说明文件职责；每个函数的定义和公开声明都要有英文 Doxygen 函数头：`@brief` 描述用途；每个参数用 `@param[in]`、`@param[out]` 或 `@param[in,out]` 描述含义；非 `void` 返回值用 `@return` 说明成功、失败或含义；必要时用 `@note` 说明单位、有效范围、前置条件、副作用及所有权。无参数或无返回值时省略对应项。避免只重复函数名。
 - 此规则适用于测试代码；ESP-IDF、第三方组件以及原有厂商示例和驱动不要求补写注释。基于原例子重写的项目自主文件遵循本规则。
 - 保留既有版权和许可声明；新增或修改时保持注释与实际行为一致。
-- 参考 ESP-IDF 风格：头文件使用保护，按标准库、依赖、项目头文件分组；公开 C 接口提供 C++ 链接保护。类型、宏、接口按职责分组，组间及带注释的函数声明之间留空行；枚举成员和独立字段逐行书写。函数定义之间留空行，声明与注释紧邻。空行是项目可读性约定，并非 C 语法要求。参考 [ESP-IDF 代码风格](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/contribute/style-guide.html)和 [Linux 内核 C 编码风格](https://docs.kernel.org/process/coding-style.html)。
+- 参考 ESP-IDF 风格：项目自主头文件统一使用 `#pragma once` 防止重复包含，按标准库、依赖、项目头文件分组；公开 C 接口提供 C++ 链接保护。类型、宏、接口按职责分组，组间及带注释的函数声明之间留空行；枚举成员和独立字段逐行书写。函数定义之间留空行，声明与注释紧邻。空行是项目可读性约定，并非 C 语法要求。参考 [ESP-IDF 代码风格](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/contribute/style-guide.html)和 [Linux 内核 C 编码风格](https://docs.kernel.org/process/coding-style.html)。
 
 ## 修改与测试
 

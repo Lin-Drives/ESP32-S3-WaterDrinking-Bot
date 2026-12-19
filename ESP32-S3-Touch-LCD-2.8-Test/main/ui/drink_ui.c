@@ -8,6 +8,7 @@
 
 #include "PWR_Key.h"
 #include "LVGL_Driver.h"
+#include "LVGL_Probe.h"
 
 #include "confirm_guard.h"
 #include "diag_comm.h"
@@ -22,6 +23,11 @@ LV_FONT_DECLARE(drink_font_clock);
 #define COLOR_INK 0x123752
 #define COLOR_PRIMARY 0x146285
 #define COLOR_BUTTON 0xD4EAF2
+
+#define STRESS_SWITCHES 100
+#define STRESS_STEP_MS 100
+#define MOTION_INTERVAL_CAPACITY 48
+#define MOTION_PERIOD_MS 40
 
 typedef enum {
     UI_OPEN_SETTINGS,
@@ -39,6 +45,7 @@ typedef enum {
     UI_PING,
     UI_BURST,
     UI_SHORT_MODE,
+    UI_STRESS,
     UI_MINUTES = 100,
 } ui_control_t;
 
@@ -52,7 +59,16 @@ typedef struct {
     lv_obj_t *mode;
 } screen_t;
 
+typedef enum {
+    MOTION_NONE,
+    MOTION_FILL,
+    MOTION_JUMP,
+    MOTION_SMALL_JUMP,
+    MOTION_NOD,
+} motion_stage_t;
+
 static const char *TAG = "M2.5-ui";
+static const char *PERF_TAG = "M2.6-perf";
 static screen_t screens[DRINK_UI_PAGE_COUNT];
 static drink_ui_flow_t flow;
 static drink_ui_page_t visible = DRINK_UI_HOME;
@@ -74,6 +90,39 @@ static lv_obj_t *diag_short_label;
 static lv_obj_t *snooze_label;
 static char short_snooze_text[32];
 static unsigned diagnostic_brightness = 70;
+static int64_t touch_input_us;
+static drink_ui_page_t touch_destination;
+static struct {
+    unsigned issued;
+    unsigned drawn;
+    int64_t next_ms;
+    bool active;
+} stress;
+static struct {
+    int64_t last_us;
+    unsigned last_stage;
+    unsigned frames;
+    unsigned chunks;
+    unsigned pixels;
+    unsigned count;
+    unsigned intervals_us[MOTION_INTERVAL_CAPACITY];
+} motion_trace;
+
+/**
+ * @brief Report the current memory counters and stack watermarks.
+ * @param[in] periodic True to write the resource sample to the serial log.
+ */
+static void report_memory(bool periodic);
+
+/**
+ * @brief Associate a recognized navigation or operation with the input sample.
+ * @param[in] destination The screen that should first display the result.
+ */
+static void expect_touch_page(drink_ui_page_t destination)
+{
+    touch_input_us = lvgl_probe_touch_edge();
+    touch_destination = destination;
+}
 
 static const char *const reminder_text[DRINK_STYLE_COUNT][4] = {
     [DRINK_STYLE_GENTLE] = {"歇一歇，喝口水吧", "忙完这段，喝两口吧", "放松肩膀，喝点水吧", "停一停，喝口水好吗"},
@@ -180,6 +229,10 @@ static void send_operation(diag_event_kind_t kind, int64_t now_us)
     switch (kind) {
     case DIAG_EVENT_CONFIRM:
         confirm_guard_sent(&confirmation_guard, message.sequence, now_us);
+        expect_touch_page(DRINK_UI_CONFIRMED);
+        break;
+    case DIAG_EVENT_SNOOZE:
+        expect_touch_page(DRINK_UI_SNOOZED);
         break;
     case DIAG_EVENT_SAVE_SETTINGS:
         save_pending = true;
@@ -202,7 +255,7 @@ static void send_operation(diag_event_kind_t kind, int64_t now_us)
  */
 static void click_control(lv_event_t *event)
 {
-    if (flow.page != visible || latest.drink.round == 0 || mode_pending) return;
+    if (flow.page != visible || latest.drink.round == 0 || mode_pending || stress.active) return;
     if (save_pending && flow.page == DRINK_UI_SETTINGS) return;
     int64_t now_us = esp_timer_get_time();
     int64_t now_ms = now_us / 1000;
@@ -210,15 +263,19 @@ static void click_control(lv_event_t *event)
     uintptr_t control = (uintptr_t)lv_event_get_user_data(event);
     switch (control) {
     case UI_OPEN_SETTINGS:
+        expect_touch_page(DRINK_UI_SETTINGS);
         enter_settings(now_ms);
         return;
     case UI_BACK_CONTROLS:
+        expect_touch_page(DRINK_UI_CONTROLS);
         drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
         return;
     case UI_OPEN_DIAGNOSTIC:
+        expect_touch_page(DRINK_UI_DIAGNOSTIC);
         drink_ui_open(&flow, DRINK_UI_DIAGNOSTIC, now_ms);
         return;
     case UI_BACK_SETTINGS:
+        expect_touch_page(DRINK_UI_SETTINGS);
         drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
         return;
     case UI_CONFIRM:
@@ -229,6 +286,20 @@ static void click_control(lv_event_t *event)
         return;
     case UI_SAVE:
         send_operation(DIAG_EVENT_SAVE_SETTINGS, now_us);
+        return;
+    case UI_STRESS:
+        if (latest.drink.phase != DRINK_FSM_COUNTING ||
+            latest.drink.next_reminder_ms - now_ms < STRESS_SWITCHES * STRESS_STEP_MS + 2000) {
+            set_static_text(screens[DRINK_UI_DIAGNOSTIC].status, "Need 12s before alert");
+            return;
+        }
+        stress.issued = 0;
+        stress.drawn = 0;
+        stress.next_ms = now_ms + STRESS_STEP_MS;
+        stress.active = true;
+        set_static_text(screens[DRINK_UI_DIAGNOSTIC].status, "Running 100 switches");
+        ESP_LOGI(PERF_TAG, "stress begin");
+        report_memory(true);
         return;
     case UI_SHORT_MODE:
         send_operation(DIAG_EVENT_SHORT_MODE, now_us);
@@ -270,6 +341,7 @@ static void press(lv_event_t *event)
     flow.activity_ms = now_ms;
     if (flow.page == DRINK_UI_HOME && latest.drink.round != 0) {
         lv_indev_wait_release(lv_indev_get_act());
+        expect_touch_page(DRINK_UI_CONTROLS);
         drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
     }
 }
@@ -472,7 +544,8 @@ static void create_diagnostics(void)
     diag_events_label = label(root, "", 0, 119, 240, NULL);
     diag_timing = label(root, "", 0, 138, 240, NULL);
     diag_stack = label(root, "UI ... App ...", 0, 159, 240, NULL);
-    lv_obj_t *coords = label(root, "Tap background", 0, 181, 240, NULL);
+    lv_obj_t *coords = label(root, "Tap background", 0, 181, 158, NULL);
+    button(root, "PERF", 163, 175, 65, 25, UI_STRESS, false);
     lv_obj_add_event_cb(root, show_touch, LV_EVENT_PRESSED, coords);
 
     lv_obj_t *brightness = label(root, "Brightness 70%", 0, 205, 240, NULL);
@@ -534,6 +607,95 @@ static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
 }
 
 /**
+ * @brief Report effective frame intervals at the end of a feedback clip.
+ * @param[in] page Feedback screen that just ended.
+ */
+static void report_motion(drink_ui_page_t page)
+{
+    if (motion_trace.frames == 0) return;
+    static char csv[MOTION_INTERVAL_CAPACITY * 8 + 1];
+    size_t used = 0;
+    csv[0] = '\0';
+    for (unsigned i = 0; i < motion_trace.count; ++i) {
+        int written = snprintf(csv + used, sizeof(csv) - used, "%s%u",
+                               i == 0 ? "" : ",", motion_trace.intervals_us[i]);
+        if (written < 0 || (size_t)written >= sizeof(csv) - used) break;
+        used += (size_t)written;
+    }
+    ESP_LOGI(PERF_TAG, "motion page=%u frames=%u chunks=%u pixels=%u n=%u gaps_us=%s",
+             (unsigned)page, motion_trace.frames, motion_trace.chunks, motion_trace.pixels,
+             motion_trace.count, csv);
+    motion_trace.frames = 0;
+    motion_trace.chunks = 0;
+    motion_trace.pixels = 0;
+    motion_trace.count = 0;
+    motion_trace.last_us = 0;
+    motion_trace.last_stage = MOTION_NONE;
+}
+
+/**
+ * @brief Identify the active feedback clip by its App start time.
+ * @return Monotonic milliseconds, or -1 when no feedback page is visible.
+ */
+static int64_t feedback_start_ms(void)
+{
+    if (visible == DRINK_UI_CONFIRMED) return latest.drink.last_confirm_ms;
+    if (visible == DRINK_UI_SNOOZED) return latest.drink.last_snooze_ms;
+    return -1;
+}
+
+/**
+ * @brief Collect one completed transfer group and report touch-to-page timing.
+ */
+static void read_display_probe(void)
+{
+    lvgl_probe_sample_t sample;
+    if (!lvgl_probe_read(&sample)) return;
+    if (sample.mark.input_us != 0) {
+        ESP_LOGI(PERF_TAG, "touch page=%u input_to_ui_us=%lld input_to_spi_us=%lld chunks=%u",
+                 sample.mark.page, (long long)(sample.mark.page_us - sample.mark.input_us),
+                 (long long)(sample.complete_us - sample.mark.input_us), sample.chunks);
+    }
+    if (sample.mark.stress) ++stress.drawn;
+    if (sample.mark.motion == MOTION_NONE || sample.mark.motion_start_ms != feedback_start_ms()) return;
+    ++motion_trace.frames;
+    motion_trace.chunks += sample.chunks;
+    motion_trace.pixels += sample.pixels;
+    if (motion_trace.last_stage == sample.mark.motion && motion_trace.count < MOTION_INTERVAL_CAPACITY) {
+        motion_trace.intervals_us[motion_trace.count++] = (unsigned)(sample.complete_us - motion_trace.last_us);
+    }
+    motion_trace.last_us = sample.complete_us;
+    motion_trace.last_stage = sample.mark.motion;
+}
+
+/**
+ * @brief Advance a diagnostic-only screen cycle or finish after the last SPI completion.
+ * @param[in] now_ms Current monotonic milliseconds.
+ */
+static void run_stress(int64_t now_ms)
+{
+    static const drink_ui_page_t route[] = {
+        DRINK_UI_SETTINGS, DRINK_UI_CONTROLS, DRINK_UI_SETTINGS, DRINK_UI_DIAGNOSTIC,
+    };
+    if (!stress.active || now_ms < stress.next_ms) return;
+    if (stress.issued == STRESS_SWITCHES || flow.page == DRINK_UI_REMINDER) {
+        bool passed = stress.drawn == STRESS_SWITCHES && flow.page == DRINK_UI_DIAGNOSTIC;
+        stress.active = false;
+        set_static_text(screens[DRINK_UI_DIAGNOSTIC].status, passed ? "100 / 100 drawn" : "PERF interrupted");
+        ESP_LOGI(PERF_TAG, "stress end issued=%u drawn=%u", stress.issued, stress.drawn);
+        report_memory(true);
+        return;
+    }
+    if (stress.issued == STRESS_SWITCHES / 2) {
+        ESP_LOGI(PERF_TAG, "stress halfway drawn=%u", stress.drawn);
+        report_memory(true);
+    }
+    drink_ui_open(&flow, route[stress.issued % (sizeof(route) / sizeof(route[0]))], now_ms);
+    ++stress.issued;
+    stress.next_ms = now_ms + STRESS_STEP_MS;
+}
+
+/**
  * @brief Load the selected page and isolate a touch that started on the old page.
  * @param[in] pointer The board's registered LVGL pointer input.
  */
@@ -541,11 +703,24 @@ static void show_page(lv_indev_t *pointer)
 {
     if (visible == flow.page) return;
     if (pointer->proc.state == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(pointer);
+    drink_ui_page_t previous = visible;
+    bool stress_switch = stress.active && flow.page != DRINK_UI_REMINDER;
     visible = flow.page;
     if ((visible == DRINK_UI_CONTROLS || visible == DRINK_UI_REMINDER) && screens[visible].status != NULL)
         set_static_text(screens[visible].status, "");
     lv_scr_load(screens[visible].root);
-    ESP_LOGI(TAG, "page=%d round=%llu test=%d", visible, (unsigned long long)latest.drink.round, latest.short_mode);
+    int64_t page_us = esp_timer_get_time();
+    if (previous >= DRINK_UI_CONFIRMED) report_motion(previous);
+    bool touch_switch = !stress_switch && touch_destination == visible && touch_input_us > 0 &&
+                        page_us - touch_input_us < 1000000;
+    lvgl_probe_mark((lvgl_probe_mark_t){
+        .input_us = touch_switch ? touch_input_us : 0, .page_us = page_us,
+        .page = (unsigned)visible, .stress = stress_switch,
+    });
+    touch_input_us = 0;
+    if (!stress_switch) {
+        ESP_LOGI(TAG, "page=%d round=%llu test=%d", visible, (unsigned long long)latest.drink.round, latest.short_mode);
+    }
 }
 
 /**
@@ -593,18 +768,21 @@ static void update_text(int64_t now_ms)
 static int motion(int elapsed, int start, int peak, int end, int height)
 {
     if (elapsed <= start || elapsed >= end) return 0;
-    if (elapsed <= peak) return height * (elapsed - start) / (peak - start);
-    return height * (end - elapsed) / (end - peak);
+    int duration = elapsed <= peak ? peak - start : end - peak;
+    int position = elapsed <= peak ? elapsed - start : end - elapsed;
+    return (height * position + duration / 2) / duration;
 }
 
 /**
  * @brief Advance the active character by one frame on the UI task.
  * @param[in] now_ms Current monotonic milliseconds.
+ * @return True if a feedback pose changed and needs immediate refresh.
  */
-static void animate(int64_t now_ms)
+static bool animate(int64_t now_ms)
 {
     screen_t *view = &screens[visible];
-    if (view->actor == NULL || visible == DRINK_UI_SETTINGS) return;
+    if (view->actor == NULL || visible == DRINK_UI_SETTINGS) return false;
+    motion_stage_t stage = MOTION_NONE;
     gudu_pose_t pose = {.fullness = (int)drink_ui_fill(&flow, &latest.drink)};
     pose.breath = motion(now_ms % 3000, 0, 1500, 3000, 2);
     int64_t blink_cycle = now_ms / 5400;
@@ -616,6 +794,9 @@ static void animate(int64_t now_ms)
     } else if (visible == DRINK_UI_CONFIRMED) {
         int elapsed = (int)(now_ms - latest.drink.last_confirm_ms);
         int rise = elapsed < 350 ? elapsed : 350;
+        if (elapsed <= 350) stage = MOTION_FILL;
+        else if (elapsed <= 950) stage = MOTION_JUMP;
+        else if (elapsed >= 970 && elapsed <= 1450) stage = MOTION_SMALL_JUMP;
         pose = (gudu_pose_t){
             .fullness = (int)flow.feedback_fill + (100 - (int)flow.feedback_fill) * rise / 350,
             .face = GUDU_HAPPY,
@@ -623,13 +804,18 @@ static void animate(int64_t now_ms)
         };
     } else if (visible == DRINK_UI_SNOOZED) {
         int elapsed = (int)(now_ms - latest.drink.last_snooze_ms);
+        stage = MOTION_NOD;
         pose = (gudu_pose_t){
             .fullness = (int)flow.feedback_fill,
             .face = GUDU_NOD,
             .nod = motion(elapsed, 0, 320, DRINK_UI_NOD_MS, 12),
         };
     }
-    gudu_update(view->actor, &view->pose, pose);
+    bool changed = gudu_update(view->actor, &view->pose, pose);
+    if (changed && stage != MOTION_NONE) {
+        lvgl_probe_mark((lvgl_probe_mark_t){.motion = stage, .motion_start_ms = feedback_start_ms()});
+    }
+    return changed && visible >= DRINK_UI_CONFIRMED;
 }
 
 /**
@@ -671,11 +857,14 @@ static void report_memory(bool periodic)
     if (!periodic) return;
     lv_mem_monitor_t pool;
     lv_mem_monitor(&pool);
-    ESP_LOGI(TAG, "bytes: internal_min=%zu dma_largest=%zu psram_min=%zu lvgl_peak=%zu lvgl_largest=%zu "
+    ESP_LOGI(TAG, "bytes: internal_min=%zu internal_free=%zu dma_largest=%zu psram_min=%zu psram_free=%zu "
+             "lvgl_peak=%zu lvgl_used=%u lvgl_largest=%zu "
              "ui_stack_min=%u ui_stack_peak=%u/%u app_stack_min=%u app_stack_peak=%u/%u",
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
-             heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), (size_t)pool.max_used, (size_t)pool.free_biggest_size,
+             heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (size_t)pool.max_used, (unsigned)(pool.total_size - pool.free_size), (size_t)pool.free_biggest_size,
              ui_free, ui_peak, DRINK_UI_STACK_BYTES, latest.app_stack_free, app_peak, DRINK_APP_STACK_BYTES);
 }
 
@@ -698,12 +887,14 @@ void drink_ui_task(void *arg)
     int64_t next_frame = 0;
     int64_t next_text = 0;
     for (;;) {
+        read_display_probe();
         diag_snapshot_t received;
         bool has_snapshot = xQueueReceive(diag_latest, &received, 0) == pdTRUE;
         int64_t now_us = esp_timer_get_time();
         int64_t now_ms = now_us / 1000;
         if (has_snapshot) apply_snapshot(&received, now_us);
         drink_ui_tick(&flow, &latest.drink, now_ms, save_pending);
+        run_stress(now_ms);
         bool page_changed = visible != flow.page;
         show_page(pointer);
         update_backlight();
@@ -712,10 +903,17 @@ void drink_ui_task(void *arg)
             next_text = now_ms + 200;
         }
         if (page_changed || now_ms >= next_frame) {
-            animate(now_ms);
-            next_frame = now_ms + (visible >= DRINK_UI_CONFIRMED ? 50 : 100);
+            bool needs_feedback_refresh = animate(now_ms);
+            if (needs_feedback_refresh) lv_timer_ready(lv_disp_get_default()->refr_timer);
+            if (visible >= DRINK_UI_CONFIRMED) {
+                // Align to the App action so the sampled pose reaches the motion apex.
+                next_frame = now_ms + MOTION_PERIOD_MS - (now_ms - feedback_start_ms()) % MOTION_PERIOD_MS;
+            } else {
+                next_frame = now_ms + 100;
+            }
         }
         lv_timer_handler();
+        read_display_probe();
         if (now_ms >= next_power) {
             PWR_Loop();
             next_power = now_ms + 100;

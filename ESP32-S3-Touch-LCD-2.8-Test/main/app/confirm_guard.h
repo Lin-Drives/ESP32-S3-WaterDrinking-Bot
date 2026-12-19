@@ -2,8 +2,7 @@
  * @file confirm_guard.h
  * @brief Prevent repeated confirmation requests while allowing retry after queue failure.
  */
-#ifndef CONFIRM_GUARD_H
-#define CONFIRM_GUARD_H
+#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,5 +47,3 @@ bool confirm_guard_acknowledge(confirm_guard_t *guard, uint32_t sequence);
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* CONFIRM_GUARD_H */

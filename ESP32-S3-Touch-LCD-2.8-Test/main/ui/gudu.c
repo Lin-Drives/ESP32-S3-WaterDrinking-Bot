@@ -134,12 +134,16 @@ lv_obj_t *gudu_create(lv_obj_t *parent, int x, int y, int size, gudu_pose_t *pos
  * @param[in] actor Character drawing object.
  * @param[in,out] previous Stored pose used by the callback.
  * @param[in] pose New pose in actor units.
+ * @return True if the appearance changed and a redraw was requested.
  */
-void gudu_update(lv_obj_t *actor, gudu_pose_t *previous, gudu_pose_t pose)
+bool gudu_update(lv_obj_t *actor, gudu_pose_t *previous, gudu_pose_t pose)
 {
-    if (previous->fullness == pose.fullness && previous->lift == pose.lift &&
-        previous->breath == pose.breath && previous->nod == pose.nod &&
-        previous->face == pose.face && previous->blink == pose.blink) return;
+    int old_height = previous->fullness * 43 / 100 + previous->breath - previous->nod;
+    int new_height = pose.fullness * 43 / 100 + pose.breath - pose.nod;
+    bool blink_visible = pose.face != GUDU_NOD && pose.face != GUDU_HAPPY;
+    bool changed = old_height != new_height || previous->lift != pose.lift ||
+                   previous->face != pose.face || (blink_visible && previous->blink != pose.blink);
     *previous = pose;
-    lv_obj_invalidate(actor);
+    if (changed) lv_obj_invalidate(actor);
+    return changed;
 }
