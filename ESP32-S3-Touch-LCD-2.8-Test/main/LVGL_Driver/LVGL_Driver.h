@@ -6,11 +6,12 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "lvgl.h"
-#include "demos/lv_demos.h"
+
 
 #include "ST7789.h"
 
-#define LVGL_BUF_LEN  (EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES / 10)
+#define LVGL_DRAW_ROWS 16
+#define LVGL_DRAW_PIXELS (EXAMPLE_LCD_H_RES * LVGL_DRAW_ROWS)
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    2
 
 extern lv_disp_draw_buf_t disp_buf;                                                 // contains internal graphic buffer(s) called draw buffer(s)

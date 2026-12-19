@@ -285,7 +285,7 @@ esp_err_t Touch_I2C_Init(void)
         .master.clk_speed = I2C_MASTER_FREQ_HZ,
     };
 
-    i2c_param_config(i2c_master_port, &conf);
+    ESP_RETURN_ON_ERROR(i2c_param_config(i2c_master_port, &conf), TAG, "Touch I2C config");
 
     return i2c_driver_install(i2c_master_port, conf.mode, I2C_MASTER_RX_BUF_DISABLE, I2C_MASTER_TX_BUF_DISABLE, 0);
 }

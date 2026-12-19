@@ -1,12 +1,7 @@
 #include "LVGL_Driver.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG_LVGL = "LVGL";
-
-void *buf1 = NULL;
-void *buf2 = NULL;
-// static lv_color_t buf1[ LVGL_BUF_LEN ];
-// static lv_color_t buf2[ LVGL_BUF_LEN];
-    
 
 lv_disp_draw_buf_t disp_buf;                                                 // contains internal graphic buffer(s) called draw buffer(s)
 lv_disp_drv_t disp_drv;                                                      // contains callback functions
@@ -33,7 +28,8 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
     int offsety1 = area->y1;
     int offsety2 = area->y2;
     // copy a buffer's content to a specific area of the display
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1 + Offset_X, offsety1 + Offset_Y, offsetx2 + Offset_X + 1, offsety2 + Offset_Y + 1, color_map);
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel_handle, offsetx1 + Offset_X,
+        offsety1 + Offset_Y, offsetx2 + Offset_X + 1, offsety2 + Offset_Y + 1, color_map));
 }
 
 /*Read the touchpad*/
@@ -44,7 +40,11 @@ void example_touchpad_read( lv_indev_drv_t * drv, lv_indev_data_t * data )
     uint8_t touchpad_cnt = 0;
 
     /* Read touch controller data */
-    esp_lcd_touch_read_data(drv->user_data);
+    static lv_indev_state_t last_state = LV_INDEV_STATE_REL;
+    if (esp_lcd_touch_read_data(drv->user_data) != ESP_OK) {
+        data->state = last_state;
+        return;
+    }
 
     /* Get coordinates */
     bool touchpad_pressed = esp_lcd_touch_get_coordinates(drv->user_data, touchpad_x, touchpad_y, NULL, &touchpad_cnt, 5);
@@ -58,7 +58,7 @@ void example_touchpad_read( lv_indev_drv_t * drv, lv_indev_data_t * data )
     } else {
         data->state = LV_INDEV_STATE_REL;
     }
-   
+    last_state = data->state;
 }
 /* Rotate display and touch, when rotated screen in LVGL. Called when driver parameters are updated. */
 void example_lvgl_port_update_callback(lv_disp_drv_t *drv)
@@ -96,11 +96,14 @@ void LVGL_Init(void)
     ESP_LOGI(TAG_LVGL, "Initialize LVGL library");
     lv_init();
     
-    buf1 = heap_caps_malloc(LVGL_BUF_LEN , MALLOC_CAP_SPIRAM);
-    assert(buf1);
-    buf2 = heap_caps_malloc(LVGL_BUF_LEN , MALLOC_CAP_SPIRAM);    
-    assert(buf2);
-    lv_disp_draw_buf_init(&disp_buf, buf1, buf2, LVGL_BUF_LEN);                              // initialize LVGL draw buffers
+    // LVGL counts pixels, the allocator counts bytes.
+    const size_t bytes = LVGL_DRAW_PIXELS * sizeof(lv_color_t);
+    const uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    lv_color_t *buf1 = heap_caps_malloc(bytes, caps);
+    lv_color_t *buf2 = heap_caps_malloc(bytes, caps);
+    ESP_ERROR_CHECK(buf1 && buf2 ? ESP_OK : ESP_ERR_NO_MEM);
+    lv_disp_draw_buf_init(&disp_buf, buf1, buf2, LVGL_DRAW_PIXELS);
+    ESP_LOGI(TAG_LVGL, "DMA draw buffers: 2 x %zu bytes, %d rows", bytes, LVGL_DRAW_ROWS);
 
     ESP_LOGI(TAG_LVGL, "Register display driver to LVGL");
     lv_disp_drv_init(&disp_drv);                                                                        // Create a new screen object and initialize the associated device

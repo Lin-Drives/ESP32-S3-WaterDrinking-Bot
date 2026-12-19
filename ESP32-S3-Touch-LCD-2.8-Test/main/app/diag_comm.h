@@ -1,0 +1,64 @@
+/** @file
+ * @brief Types and interfaces for diagnostic inter-task communication.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+
+#include "drink_fsm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    DIAG_EVENT_PING,
+    DIAG_EVENT_CONFIRM,
+    DIAG_EVENT_SNOOZE,
+} diag_event_kind_t;
+
+typedef struct {
+    diag_event_kind_t kind;
+    uint64_t round;
+    uint32_t sequence;
+    int64_t sent_us;
+} diag_event_t;
+
+typedef struct {
+    uint32_t processed;
+    uint32_t last_sequence;
+    uint32_t seconds;
+    unsigned app_stack_free;
+    int64_t sent_us;
+    int64_t processed_us;
+    drink_fsm_snapshot_t drink;
+    drink_fsm_result_t result;
+    diag_event_kind_t last_kind;
+    bool has_confirm_result;
+    uint32_t confirm_sequence;
+    drink_fsm_result_t confirm_result;
+} diag_snapshot_t;
+
+extern QueueHandle_t diag_events;
+extern QueueHandle_t diag_latest;
+
+/**
+ * @brief Create the event and latest-snapshot queues.
+ * @return True if both queues were created; false if allocation failed.
+ */
+bool diag_comm_init(void);
+
+/**
+ * @brief Process queued events and deadlines, and publish current snapshots.
+ * @param[in] arg Unused task argument.
+ * @note Runs continuously unless FSM initialization fails.
+ */
+void diag_app_task(void *arg);
+
+#ifdef __cplusplus
+}
+#endif
