@@ -80,7 +80,6 @@ void lv_example_keyboard_1(void);
 
 void lv_example_label_1(void);
 void lv_example_label_2(void);
-void lv_example_label_3(void);
 void lv_example_label_4(void);
 void lv_example_label_5(void);
 

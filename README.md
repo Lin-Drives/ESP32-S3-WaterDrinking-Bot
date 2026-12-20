@@ -44,6 +44,12 @@ I (2418) main_task: Returned from app_main()
 
 默认 SDK 目录为 `~/Work/05_Tools/Espressif/frameworks/esp-idf-v5.5.0`，工具目录为 `~/Work/05_Tools/Espressif/tools`。使用其他目录时可设置 `IDF_PATH` 和 `IDF_TOOLS_PATH`，并使用对应的 ESP-IDF Python 运行脚本。脚本仅读取工具路径并生成工作区，不触发 CMake。
 
+## 许可证
+
+- 项目自有软件采用 [MIT](LICENSE)，版权所有 © 2026 Lin-Drives。
+- 咕嘟角色图样及其导出图像采用 [CC BY 4.0](assets/gudu/LICENSE)。转载或改作时请署名 Lin-Drives、附许可链接并标明改动。见[角色素材说明](assets/gudu/README.md#许可与署名)。
+- 第三方组件、字体和厂商示例按各自条款处理。仍在用的部分微雪示例驱动有待确认再分发许可。见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
 切换 ESP-IDF 版本后，请检查工程的 `.vscode/settings.json`。如果扩展写入了本机的 `idf.currentSetup` 绝对路径，将它保留在对应平台的工作区中，避免提交到共享设置。
 
 共享的 C/C++ 配置保留原 Windows 项 `ESP-IDF`，macOS 使用 `Mac`。如安装 Microsoft C/C++ 扩展且配置未自动切换，可用命令面板的 C/C++ 配置选择命令切换。旧版扩展任务保留供 Windows 使用，macOS 使用乐鑫 ESP-IDF 扩展自带的命令。
