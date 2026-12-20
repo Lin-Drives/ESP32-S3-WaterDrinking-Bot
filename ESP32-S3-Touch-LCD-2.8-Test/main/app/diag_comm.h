@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
+#include "drink_clock.h"
 #include "drink_fsm.h"
 #include "drink_settings.h"
 
@@ -25,6 +26,9 @@ typedef enum {
     DIAG_EVENT_SNOOZE,
     DIAG_EVENT_SAVE_SETTINGS,
     DIAG_EVENT_SHORT_MODE,
+    DIAG_EVENT_CLOCK_OPEN,
+    DIAG_EVENT_CLOCK_CANCEL,
+    DIAG_EVENT_CLOCK_CONFIRM,
 } diag_event_kind_t;
 
 typedef struct {
@@ -34,6 +38,7 @@ typedef struct {
     int64_t sent_us;
     drink_settings_t settings;
     bool short_mode;
+    uint32_t clock_request;
 } diag_event_t;
 
 typedef struct {
@@ -55,6 +60,9 @@ typedef struct {
     bool has_save_result;
     uint32_t save_sequence;
     drink_settings_save_result_t save_result;
+    drink_clock_reading_t clock;
+    drink_clock_sync_t clock_sync;
+    uint32_t clock_sequence;
 } diag_snapshot_t;
 
 extern QueueHandle_t diag_events;

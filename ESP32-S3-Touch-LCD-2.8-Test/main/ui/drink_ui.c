@@ -46,6 +46,9 @@ typedef enum {
     UI_BURST,
     UI_SHORT_MODE,
     UI_STRESS,
+    UI_SHOW_CLOCK,
+    UI_CLOCK_ACTION,
+    UI_CLOCK_BACK,
     UI_MINUTES = 100,
 } ui_control_t;
 
@@ -54,6 +57,7 @@ typedef struct {
     lv_obj_t *actor;
     gudu_pose_t pose;
     lv_obj_t *time;
+    lv_obj_t *calendar;
     lv_obj_t *message;
     lv_obj_t *status;
     lv_obj_t *mode;
@@ -88,6 +92,12 @@ static lv_obj_t *diag_timing;
 static lv_obj_t *diag_stack;
 static lv_obj_t *diag_short_label;
 static lv_obj_t *snooze_label;
+static lv_obj_t *clock_hint;
+static lv_obj_t *clock_action;
+static lv_obj_t *clock_back;
+static uint32_t clock_pending;
+static uint32_t clock_request;
+static bool clock_confirm_pending;
 static char short_snooze_text[32];
 static unsigned diagnostic_brightness = 70;
 static int64_t touch_input_us;
@@ -250,6 +260,33 @@ static void send_operation(diag_event_kind_t kind, int64_t now_us)
 }
 
 /**
+ * @brief Queue a clock action tagged with the window the UI is showing.
+ * @param[in] kind Local clock action.
+ * @param[in] now_us Monotonic time in microseconds.
+ * @return True if the App queue accepted the command.
+ */
+static bool send_clock(diag_event_kind_t kind, int64_t now_us)
+{
+    diag_event_t message = {
+        .kind = kind,
+        .sequence = ++sequence,
+        .clock_request = clock_request,
+        .short_mode = latest.short_mode,
+        .sent_us = now_us,
+    };
+    lv_obj_t *status = screens[DRINK_UI_CLOCK].status;
+    if (xQueueSend(diag_events, &message, 0) != pdPASS) {
+        set_static_text(status, "操作繁忙，请重试");
+        return false;
+    }
+    set_static_text(status, "");
+    clock_pending = message.sequence;
+    clock_confirm_pending = kind == DIAG_EVENT_CLOCK_CONFIRM;
+    if (kind == DIAG_EVENT_CLOCK_OPEN) clock_request = message.sequence;
+    return true;
+}
+
+/**
  * @brief Handle an independent short tap on a visible control.
  * @param[in] event LVGL short-click event with the control identifier as user data.
  */
@@ -275,6 +312,30 @@ static void click_control(lv_event_t *event)
         drink_ui_open(&flow, DRINK_UI_DIAGNOSTIC, now_ms);
         return;
     case UI_BACK_SETTINGS:
+        expect_touch_page(DRINK_UI_SETTINGS);
+        drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
+        return;
+    case UI_SHOW_CLOCK:
+        if (latest.short_mode) {
+            set_static_text(screens[DRINK_UI_SETTINGS].status, "测试中不可校时");
+            return;
+        }
+        set_static_text(screens[DRINK_UI_CLOCK].status, "");
+        expect_touch_page(DRINK_UI_CLOCK);
+        drink_ui_open(&flow, DRINK_UI_CLOCK, now_ms);
+        return;
+    case UI_CLOCK_ACTION:
+        if (clock_pending != 0) return;
+        if (latest.clock_sync.phase == DRINK_CLOCK_CANDIDATE && now_ms < latest.clock_sync.deadline_ms) {
+            send_clock(DIAG_EVENT_CLOCK_CONFIRM, now_us);
+        } else if (!drink_clock_active(&latest.clock_sync)) {
+            send_clock(DIAG_EVENT_CLOCK_OPEN, now_us);
+        }
+        return;
+    case UI_CLOCK_BACK:
+        if (clock_confirm_pending) return;
+        if ((clock_pending != 0 || drink_clock_active(&latest.clock_sync)) &&
+            !send_clock(DIAG_EVENT_CLOCK_CANCEL, now_us)) return;
         expect_touch_page(DRINK_UI_SETTINGS);
         drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
         return;
@@ -434,14 +495,15 @@ static void create_home(void)
 
     screen_t *controls = &screens[DRINK_UI_CONTROLS];
     make_screen(DRINK_UI_CONTROLS);
-    controls->actor = gudu_create(controls->root, 64, 27, 112, &controls->pose);
+    controls->calendar = label(controls->root, "待校时", 8, 17, 152, NULL);
+    controls->actor = gudu_create(controls->root, 64, 34, 112, &controls->pose);
     button(controls->root, "设置", 170, 11, 58, 42, UI_OPEN_SETTINGS, false);
     controls->time = label(controls->root, "--:--", 0, 146, 240, &drink_font_clock);
     confirmed_count = label(controls->root, "", 0, 196, 240, NULL);
     controls->status = label(controls->root, "", 0, 222, 240, NULL);
     button(controls->root, "已喝水", 16, 253, 208, 53, UI_CONFIRM, true);
     home->mode = label(home->root, "", 0, 9, 240, NULL);
-    controls->mode = label(controls->root, "", 7, 9, 81, NULL);
+    controls->mode = label(controls->root, "", 3, 45, 64, NULL);
 }
 
 /**
@@ -451,25 +513,45 @@ static void create_settings(void)
 {
     screen_t *view = &screens[DRINK_UI_SETTINGS];
     lv_obj_t *root = make_screen(DRINK_UI_SETTINGS);
-    label(root, "饮水间隔", 0, 5, 240, NULL);
-    button(root, "-5", 10, 30, 50, 39, UI_MINUS, false);
-    interval_label = label(root, "", 63, 38, 114, NULL);
-    button(root, "+5", 180, 30, 50, 39, UI_PLUS, false);
+    view->calendar = label(root, "待校时", 4, 9, 153, NULL);
+    button(root, "校时", 160, 3, 70, 32, UI_SHOW_CLOCK, false);
+    label(root, "饮水间隔", 0, 32, 240, NULL);
+    button(root, "-5", 10, 53, 50, 35, UI_MINUS, false);
+    interval_label = label(root, "", 63, 59, 114, NULL);
+    button(root, "+5", 180, 53, 50, 35, UI_PLUS, false);
 
     static const unsigned presets[] = {30, 45, 60, 75, 90, 120};
     static const char *const minutes[] = {"30", "45", "60", "75", "90", "120"};
     for (unsigned i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i)
-        button(root, minutes[i], 10 + (i % 3) * 75, 76 + (i / 3) * 34, 70, 30, UI_MINUTES + presets[i], false);
-    label(root, "提醒风格", 0, 146, 240, NULL);
-    style_button[DRINK_STYLE_GENTLE] = button(root, "温柔", 10, 173, 70, 34, UI_STYLE_GENTLE, false);
-    style_button[DRINK_STYLE_PLAYFUL] = button(root, "俏皮", 85, 173, 70, 34, UI_STYLE_PLAYFUL, false);
-    style_button[DRINK_STYLE_BRIEF] = button(root, "简洁", 160, 173, 70, 34, UI_STYLE_BRIEF, false);
-    view->actor = gudu_create(root, 15, 208, 47, &view->pose);
-    view->message = label(root, "", 64, 220, 166, NULL);
-    view->status = label(root, "", 0, 251, 240, NULL);
+        button(root, minutes[i], 10 + (i % 3) * 75, 93 + (i / 3) * 32, 70, 29, UI_MINUTES + presets[i], false);
+    label(root, "提醒风格", 0, 155, 240, NULL);
+    style_button[DRINK_STYLE_GENTLE] = button(root, "温柔", 10, 177, 70, 34, UI_STYLE_GENTLE, false);
+    style_button[DRINK_STYLE_PLAYFUL] = button(root, "俏皮", 85, 177, 70, 34, UI_STYLE_PLAYFUL, false);
+    style_button[DRINK_STYLE_BRIEF] = button(root, "简洁", 160, 177, 70, 34, UI_STYLE_BRIEF, false);
+    view->actor = gudu_create(root, 15, 213, 43, &view->pose);
+    view->message = label(root, "", 64, 225, 166, NULL);
+    view->status = label(root, "", 0, 254, 240, NULL);
     button(root, "返回", 10, 278, 70, 36, UI_BACK_CONTROLS, false);
     button(root, "保存", 85, 278, 70, 36, UI_SAVE, true);
     button(root, "诊断", 160, 278, 70, 36, UI_OPEN_DIAGNOSTIC, false);
+}
+
+/**
+ * @brief Create the local approval screen for BLE clock setting.
+ */
+static void create_clock(void)
+{
+    screen_t *view = &screens[DRINK_UI_CLOCK];
+    lv_obj_t *root = make_screen(DRINK_UI_CLOCK);
+    label(root, "蓝牙校时", 0, 19, 240, NULL);
+    label(root, "当前时间", 0, 65, 240, NULL);
+    view->calendar = label(root, "待校时", 0, 90, 240, NULL);
+    label(root, "接收时间", 0, 131, 240, NULL);
+    view->message = label(root, "", 0, 157, 240, NULL);
+    clock_hint = label(root, "", 5, 197, 230, NULL);
+    view->status = label(root, "", 0, 233, 240, NULL);
+    clock_back = button(root, "返回", 10, 270, 105, 44, UI_CLOCK_BACK, false);
+    clock_action = button(root, "开启蓝牙", 125, 270, 105, 44, UI_CLOCK_ACTION, true);
 }
 
 /**
@@ -583,6 +665,10 @@ static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
 
     drink_ui_sync(&flow, mode_changed ? &empty : &latest.drink, &received->drink, now_ms);
     latest = *received;
+    if (clock_pending == latest.clock_sequence) {
+        clock_pending = 0;
+        clock_confirm_pending = false;
+    }
     if (save_pending && latest.has_save_result && latest.save_sequence == save_sequence) {
         save_pending = false;
         set_static_text(screens[DRINK_UI_SETTINGS].status, save_text[latest.save_result]);
@@ -724,13 +810,83 @@ static void show_page(lv_indev_t *pointer)
 }
 
 /**
- * @brief Draw the active clock and screen-specific text.
- * @param[in] now_ms Monotonic time in milliseconds.
+ * @brief Format the wall clock in the space available on the current page.
+ * @param[in] view Target LVGL label.
+ * @param[in] local Calendar value validated by App.
+ * @param[in] compact True for the operation-page month and day format.
+ * @param[in] seconds True to include seconds on the approval screen.
+ */
+static void update_calendar(lv_obj_t *view, drink_datetime_t local, bool compact, bool seconds)
+{
+    char text[32];
+    if (compact) {
+        snprintf(text, sizeof(text), "%02u/%02u %02u:%02u",
+                 (unsigned)local.date.month, (unsigned)local.date.day,
+                 (unsigned)local.hour, (unsigned)local.minute);
+    } else if (seconds) {
+        snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u:%02u",
+                 (unsigned)local.date.year, (unsigned)local.date.month, (unsigned)local.date.day,
+                 (unsigned)local.hour, (unsigned)local.minute, (unsigned)local.second);
+    } else {
+        snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u",
+                 (unsigned)local.date.year, (unsigned)local.date.month, (unsigned)local.date.day,
+                 (unsigned)local.hour, (unsigned)local.minute);
+    }
+    if (strcmp(lv_label_get_text(view), text) != 0) lv_label_set_text(view, text);
+}
+
+/**
+ * @brief Display the proposal and enable only the actions allowed by the current phase.
+ * @param[in] now_ms Current monotonic milliseconds.
+ */
+static void update_clock_page(int64_t now_ms)
+{
+    static const char *const hints[] = {
+        [DRINK_CLOCK_IDLE] = "开启后，在 Mac 发送时间",
+        [DRINK_CLOCK_EXPIRED] = "校时已超时",
+        [DRINK_CLOCK_SAVED] = "校时已完成",
+        [DRINK_CLOCK_RADIO_ERROR] = "蓝牙不可用，请重试",
+        [DRINK_CLOCK_RTC_ERROR] = "校时失败，请重试",
+    };
+    const drink_clock_sync_t *sync = &latest.clock_sync;
+    bool active = drink_clock_active(sync) && now_ms < sync->deadline_ms;
+    bool has_candidate = active && sync->phase == DRINK_CLOCK_CANDIDATE;
+    lv_obj_t *candidate = screens[DRINK_UI_CLOCK].message;
+    if (has_candidate) update_calendar(candidate, sync->candidate, false, true);
+    else set_static_text(candidate, "--");
+    if (active) {
+        const char *format = has_candidate ? "请核对并确认 · %u 秒" : "等待 Mac · %u 秒";
+        unsigned seconds = (unsigned)((sync->deadline_ms - now_ms + 999) / 1000);
+        char text[64];
+        snprintf(text, sizeof(text), format, seconds);
+        if (strcmp(lv_label_get_text(clock_hint), text) != 0) lv_label_set_text(clock_hint, text);
+    } else {
+        set_static_text(clock_hint, drink_clock_active(sync) ? hints[DRINK_CLOCK_EXPIRED] : hints[sync->phase]);
+    }
+    if (clock_pending != 0 || (active && !has_candidate)) lv_obj_add_state(clock_action, LV_STATE_DISABLED);
+    else lv_obj_clear_state(clock_action, LV_STATE_DISABLED);
+    if (clock_confirm_pending) lv_obj_add_state(clock_back, LV_STATE_DISABLED);
+    else lv_obj_clear_state(clock_back, LV_STATE_DISABLED);
+    set_static_text(lv_obj_get_child(clock_back, 0), active ? "取消" : "返回");
+    set_static_text(lv_obj_get_child(clock_action, 0), has_candidate ? "确认校时" : "开启蓝牙");
+}
+
+/**
+ * @brief Update labels for the visible screen from current App state.
+ * @param[in] now_ms Current monotonic milliseconds.
  */
 static void update_text(int64_t now_ms)
 {
     screen_t *view = &screens[visible];
     if (view->mode != NULL) set_static_text(view->mode, latest.short_mode ? "10 秒测试" : "");
+    if (view->calendar != NULL) {
+        if (latest.clock.valid) {
+            update_calendar(view->calendar, latest.clock.local, visible == DRINK_UI_CONTROLS,
+                            visible == DRINK_UI_CLOCK);
+        } else {
+            set_static_text(view->calendar, "待校时");
+        }
+    }
     if (view->time != NULL && latest.drink.round != 0) {
         int64_t remaining = latest.drink.next_reminder_ms - now_ms;
         unsigned seconds = remaining > 0 ? (unsigned)((remaining + 999) / 1000) : 0;
@@ -741,6 +897,9 @@ static void update_text(int64_t now_ms)
         if (strcmp(lv_label_get_text(view->time), time) != 0) lv_label_set_text(view->time, time);
     }
     switch (visible) {
+    case DRINK_UI_CLOCK:
+        update_clock_page(now_ms);
+        break;
     case DRINK_UI_REMINDER:
         set_static_text(snooze_label, latest.short_mode ? short_snooze_text : daily_snooze_text);
         set_static_text(view->message, reminder_text[latest.settings.style][drink_ui_reminder_tier(&latest.drink)]);
@@ -879,6 +1038,7 @@ void drink_ui_task(void *arg)
     lv_indev_t *pointer = lv_indev_get_next(NULL);
     create_home();
     create_settings();
+    create_clock();
     create_alerts();
     create_diagnostics();
     int64_t next_power = 0;

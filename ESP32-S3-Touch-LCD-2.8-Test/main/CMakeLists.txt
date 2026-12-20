@@ -4,6 +4,12 @@ idf_component_register(
         "main.c"
         "app/diag_comm.c"
         "app/confirm_guard.c"
+        "app/drink_clock.c"
+        "app/drink_clock_ble.c"
+        "app/drink_record_date.c"
+        "app/drink_history.c"
+        "app/drink_history_nvs.c"
+        "app/drink_rtc.c"
         "app/drink_fsm.c"
         "app/drink_settings.c"
         "app/drink_timer_store.c"
@@ -17,9 +23,11 @@ idf_component_register(
         "Touch_Driver/CST328.c"
         "LVGL_Driver/LVGL_Driver.c"
         "PWR_Key/PWR_Key.c"
+        "I2C_Driver/I2C_Driver.c"
     INCLUDE_DIRS
         "."
         "app"
+        "I2C_Driver"
         "ui"
         "LCD_Driver"
         "LCD_Driver/Vernon_ST7789T"
@@ -27,7 +35,7 @@ idf_component_register(
         "Touch_Driver/esp_lcd_touch"
         "LVGL_Driver"
         "PWR_Key"
-    PRIV_REQUIRES nvs_flash
+    PRIV_REQUIRES bt driver nvs_flash
 )
 
 if(CONFIG_GUDU_SPRITES)

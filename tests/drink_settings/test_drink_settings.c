@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include "diag_comm.h"
+#include "drink_clock_ble.h"
+#include "drink_rtc.h"
 #include "drink_timer_store.h"
 #include "host_sdk.h"
 
@@ -31,9 +33,19 @@ static struct {
 typedef struct {
     int64_t seconds;
     bool timeout;
+    bool offer_clock;
+    bool fail_clock_read;
     esp_err_t write_error;
     diag_event_t event;
 } scripted_step_t;
+
+static struct {
+    int64_t ble_deadline_ms;
+    bool offer;
+    bool fail_read;
+    unsigned writes;
+    drink_datetime_t value;
+} clock_fixture;
 
 static const scripted_step_t script[] = {
     { .seconds = 2400, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 1, .settings = {45, DRINK_STYLE_GENTLE} } },
@@ -70,6 +82,23 @@ static const scripted_step_t snooze_script[] = {
     { .seconds = 28, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 3 } },
     { .seconds = 3600, .timeout = true },
     { .seconds = 3601, .event = { .kind = DIAG_EVENT_SNOOZE, .sequence = 4, .round = 1 } },
+};
+
+static const scripted_step_t clock_script[] = {
+    { .seconds = 1, .event = { .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 1 } },
+    { .seconds = 2, .timeout = true, .offer_clock = true },
+    { .seconds = 3, .event = { .kind = DIAG_EVENT_CLOCK_CANCEL, .sequence = 2, .clock_request = 1 } },
+    { .seconds = 4, .event = { .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 3 } },
+    { .seconds = 5, .timeout = true, .offer_clock = true },
+    { .seconds = 64, .event = { .kind = DIAG_EVENT_CLOCK_CONFIRM, .sequence = 4, .clock_request = 3 } },
+    { .seconds = 65, .event = { .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 5 } },
+    { .seconds = 66, .timeout = true, .offer_clock = true },
+    { .seconds = 67, .event = { .kind = DIAG_EVENT_CLOCK_CONFIRM, .sequence = 6, .clock_request = 3 } },
+    { .seconds = 68, .event = { .kind = DIAG_EVENT_CLOCK_CONFIRM, .sequence = 7, .clock_request = 5 } },
+    { .seconds = 69, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 8, .short_mode = true } },
+    { .seconds = 70, .event = { .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 9, .short_mode = true } },
+    { .seconds = 79, .timeout = true, .fail_clock_read = true },
+    { .seconds = 80, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 10, .round = 1, .short_mode = true } },
 };
 
 static int event_queue;
@@ -252,6 +281,8 @@ int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
     if (step == timeline_length) longjmp(stop_task, 1);
     clock_us = timeline[step].seconds * INT64_C(1000000);
     flash.write_error = timeline[step].write_error;
+    clock_fixture.offer = timeline[step].offer_clock;
+    clock_fixture.fail_read = timeline[step].fail_clock_read;
     *(diag_event_t *)item = timeline[step].event;
     ((diag_event_t *)item)->sent_us = clock_us;
     return timeline[step++].timeout ? 0 : pdTRUE;
@@ -287,6 +318,69 @@ void vTaskDelete(void *task)
 {
     (void)task;
     assert(false);
+}
+
+/** @brief Simulate the clock's shared I2C bus.
+ * @return ESP_OK for the test bus.
+ */
+esp_err_t drink_rtc_init(void)
+{
+    return ESP_OK;
+}
+
+/** @brief Read the fixture clock only after a successful approval.
+ * @param[out] local Fake RTC calendar on success.
+ * @return ESP_OK when valid, or an injected read error.
+ */
+esp_err_t drink_rtc_read(drink_datetime_t *local)
+{
+    if (clock_fixture.writes == 0 || clock_fixture.fail_read) return ESP_FAIL;
+    *local = clock_fixture.value;
+    return ESP_OK;
+}
+
+/** @brief Capture a confirmed RTC write and verify the transport was closed first.
+ * @param[in] local Calendar requested by App.
+ * @param[out] verified Simulated readback.
+ * @return ESP_OK on successful write.
+ */
+esp_err_t drink_rtc_write(drink_datetime_t local, drink_datetime_t *verified)
+{
+    assert(clock_fixture.ble_deadline_ms == 0);
+    ++clock_fixture.writes;
+    clock_fixture.value = *verified = local;
+    return ESP_OK;
+}
+
+/** @brief Set the BLE fixture deadline after a local open command.
+ * @param[in] deadline_ms Absolute monotonic deadline in milliseconds.
+ * @return True for an available radio.
+ */
+bool drink_clock_ble_open(int64_t deadline_ms)
+{
+    assert(clock_fixture.ble_deadline_ms == 0);
+    clock_fixture.ble_deadline_ms = deadline_ms;
+    return true;
+}
+
+/** @brief Close the BLE fixture window. */
+void drink_clock_ble_close(void)
+{
+    clock_fixture.ble_deadline_ms = 0;
+}
+
+/** @brief Deliver a proposal only at the scripted time.
+ * @param[out] local Candidate local time.
+ * @param[out] received_ms Monotonic receipt time.
+ * @return Fixture transport state.
+ */
+drink_clock_ble_result_t drink_clock_ble_poll(drink_datetime_t *local, int64_t *received_ms)
+{
+    if (!clock_fixture.offer) return DRINK_BLE_WAITING;
+    assert(clock_fixture.ble_deadline_ms > clock_us / 1000);
+    *local = (drink_datetime_t){ .date = {2026, 12, 20}, .hour = 13, .minute = 40, .second = 58 };
+    *received_ms = clock_us / 1000;
+    return DRINK_BLE_PROPOSAL;
 }
 
 /** @brief Check defaults, format compatibility, range and step validation, and failed saves. */
@@ -455,6 +549,31 @@ static void timer_checkpoints(void)
     assert(flash.timer_writes == 3 && flash.timer_stored == UINT64_C(0xD8023C0000360440));
 }
 
+/** @brief Verify clock confirmation, timeout, diagnostics, and monotonic reminders through App. */
+static void clock_timing(void)
+{
+    memset(&flash, 0, sizeof(flash));
+    timeline = clock_script;
+    timeline_length = sizeof(clock_script) / sizeof(clock_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(published == timeline_length + 1 && clock_fixture.writes == 1);
+    assert(!snapshots[0].clock.valid);
+    assert(snapshots[1].clock_sync.phase == DRINK_CLOCK_WAITING);
+    assert(snapshots[2].clock_sync.phase == DRINK_CLOCK_CANDIDATE && !snapshots[2].clock.valid);
+    assert(snapshots[3].clock_sync.phase == DRINK_CLOCK_IDLE && !snapshots[3].clock.valid);
+    assert(snapshots[6].clock_sync.phase == DRINK_CLOCK_EXPIRED && !snapshots[6].clock.valid);
+    assert(snapshots[9].clock_sync.phase == DRINK_CLOCK_CANDIDATE && !snapshots[9].clock.valid);
+    assert(snapshots[10].clock_sync.phase == DRINK_CLOCK_SAVED && snapshots[10].clock.valid);
+    assert(snapshots[10].clock.local.minute == 41 && snapshots[10].clock.local.second == 0);
+    assert(snapshots[10].drink.next_reminder_ms == snapshots[0].drink.next_reminder_ms);
+    assert(snapshots[10].drink.confirmed_count == 0 && snapshots[10].processed == 0);
+    assert(snapshots[12].short_mode && clock_fixture.ble_deadline_ms == 0);
+    assert(snapshots[13].drink.phase == DRINK_FSM_REMINDING && !snapshots[13].clock.valid);
+    assert(snapshots[14].drink.confirmed_count == 1 && snapshots[14].drink.next_reminder_ms == 90000);
+}
+
 /** @brief Run the host persistence and App integration suites.
  * @return Zero after all assertions pass.
  */
@@ -464,6 +583,7 @@ int main(void)
     app_snapshots();
     snooze_timing();
     timer_checkpoints();
+    clock_timing();
     puts("drink_settings: storage and App snapshots passed");
     return 0;
 }

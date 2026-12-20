@@ -3,6 +3,8 @@
  */
 #include "drink_ui_flow.h"
 
+#include "drink_clock.h"
+
 #define FIRST_REMINDER_FILL 65U
 #define FULLNESS_STEP 5U
 
@@ -105,6 +107,9 @@ void drink_ui_tick(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *drink, int
         break;
     case DRINK_UI_SETTINGS:
         if (!saving && idle >= 60000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
+        break;
+    case DRINK_UI_CLOCK:
+        if (idle >= DRINK_CLOCK_WINDOW_MS + 30000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_CONFIRMED:
         if (now_ms - drink->last_confirm_ms >= DRINK_UI_CONFIRM_MS)

@@ -342,6 +342,7 @@ int main(void)
     LVGL_Init();
     create_home();
     create_settings();
+    create_clock();
     create_alerts();
     create_diagnostics();
     backend.settings = (drink_settings_t){60, DRINK_STYLE_GENTLE};
@@ -363,6 +364,7 @@ int main(void)
     frame(800);
     contact(120, 280, LV_INDEV_STATE_RELEASED);
     assert(sends == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "待校时") == 0);
     save_screen("controls");
 
     /* A long press on an active button and an unsuccessful enqueue must never record. */
@@ -392,11 +394,65 @@ int main(void)
     tap(200, 28);
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS);
-    tap(120, 89);
-    tap(205, 49);
+    tap(120, 105);
+    tap(205, 70);
     tap(120, 190);
     assert(draft.interval_minutes == 50 && draft.style == DRINK_STYLE_PLAYFUL);
     save_screen("settings");
+
+    int64_t deadline = latest.drink.next_reminder_ms;
+    tap(195, 17);
+    assert(visible == DRINK_UI_CLOCK);
+    tap(175, 294);
+    assert(command.kind == DIAG_EVENT_CLOCK_OPEN && clock_pending == command.sequence);
+    backend.clock_sequence = command.sequence;
+    drink_clock_open(&backend.clock_sync, command.sequence, clock_ms);
+    frame(35);
+    unsigned before_clock = sends;
+    tap(175, 294);
+    assert(sends == before_clock && lv_obj_has_state(clock_action, LV_STATE_DISABLED));
+    drink_datetime_t candidate = { .date = {2026, 12, 20}, .hour = 9, .minute = 35, .second = 49 };
+    assert(drink_clock_propose(&backend.clock_sync, candidate, clock_ms));
+    frame(35);
+    assert(strcmp(lv_label_get_text(screens[visible].message), "2026-12-20 09:35:49") == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "待校时") == 0);
+    save_screen("clock-candidate");
+    tap(60, 294);
+    assert(command.kind == DIAG_EVENT_CLOCK_CANCEL && command.clock_request == backend.clock_sync.request);
+    backend.clock_sequence = command.sequence;
+    drink_clock_close(&backend.clock_sync, DRINK_CLOCK_IDLE);
+    frame(35);
+    assert(visible == DRINK_UI_SETTINGS && !latest.clock.valid && draft.interval_minutes == 50);
+
+    tap(195, 17);
+    tap(175, 294);
+    backend.clock_sequence = command.sequence;
+    drink_clock_open(&backend.clock_sync, command.sequence, clock_ms);
+    assert(drink_clock_propose(&backend.clock_sync, candidate, clock_ms));
+    frame(35);
+    tap(175, 294);
+    assert(command.kind == DIAG_EVENT_CLOCK_CONFIRM && command.clock_request == backend.clock_sync.request);
+    before_clock = sends;
+    tap(60, 294);
+    assert(sends == before_clock && visible == DRINK_UI_CLOCK);
+    backend.clock_sequence = command.sequence;
+    assert(drink_clock_confirm(&backend.clock_sync, command.clock_request, clock_ms, &backend.clock.local));
+    backend.clock.valid = true;
+    backend.clock_sync.phase = DRINK_CLOCK_SAVED;
+    frame(35);
+    assert(strcmp(lv_label_get_text(clock_hint), "校时已完成") == 0);
+    tap(60, 294);
+    assert(visible == DRINK_UI_SETTINGS && latest.drink.next_reminder_ms == deadline);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "2026-12-20 09:35") == 0);
+    tap(40, 294);
+    assert(visible == DRINK_UI_CONTROLS);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "12/20 09:35") == 0);
+    save_screen("controls-with-date");
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS);
+    tap(120, 105);
+    tap(205, 70);
+    tap(120, 190);
 
     tap(120, 294);
     assert(command.kind == DIAG_EVENT_SAVE_SETTINGS && save_pending);
@@ -416,13 +472,13 @@ int main(void)
     frame(35);
     assert(!save_pending && latest.settings.interval_minutes == 50);
     assert(strcmp(lv_label_get_text(screens[visible].status), "已保存") == 0);
-    tap(37, 49);
+    tap(37, 70);
     frame(60000);
     assert(visible == DRINK_UI_HOME);
     tap(120, 220);
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50);
-    tap(206, 49);
+    tap(206, 70);
     assert(draft.interval_minutes == 55);
 
     /* Hold over the new reminder's snooze button, using the old save button. */
@@ -468,7 +524,7 @@ int main(void)
     save_screen("snoozed");
     at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
-    tap(206, 49);
+    tap(206, 70);
     assert(draft.interval_minutes == 60);
     while (latest.drink.next_reminder_ms - clock_ms > 45000) {
         frame(44000);
@@ -522,7 +578,7 @@ int main(void)
     assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
     tap(120, 220);
     tap(200, 28);
-    tap(205, 49);
+    tap(205, 70);
     tap(120, 190);
     assert(draft.interval_minutes == 55 && draft.style == DRINK_STYLE_PLAYFUL);
     at(latest.drink.next_reminder_ms);
@@ -558,6 +614,9 @@ int main(void)
         assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
     }
     unsigned before = sends;
+    tap(195, 17);
+    assert(visible == DRINK_UI_SETTINGS && sends == before);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "测试中不可校时") == 0);
     tap(120, 294);
     assert(sends == before && strcmp(lv_label_get_text(screens[visible].status), "测试中不可保存") == 0);
     tap(196, 294);
@@ -578,6 +637,11 @@ int main(void)
     }
     check_caption(short_snooze_text, &drink_font_zh, 208);
     check_caption("120:00", &drink_font_clock, 240);
+    check_caption("2026-12-20 09:35", &drink_font_zh, 153);
+    check_caption("2026-12-20 09:35:49", &drink_font_zh, 240);
+    check_caption("开启后，在 Mac 发送时间", &drink_font_zh, 230);
+    check_caption("请核对并确认 · 60 秒", &drink_font_zh, 230);
+    check_caption("测试中不可校时", &drink_font_zh, 240);
     lv_mem_monitor_t pool;
     lv_mem_monitor(&pool);
     assert(pool.max_used <= 36 * 1024);

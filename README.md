@@ -1,7 +1,7 @@
 # ESP32-S3-WaterDrinking-Bot
-我想做一个放在桌上的饮水提醒器。早上在微雪 ESP32-S3-Touch-LCD-2.8 上设好间隔，到点看到提醒，喝完水点一下屏幕，记下一次。
+咕嘟是一台运行在微雪 ESP32-S3 2.8 寸触屏上的离线饮水提醒器。平时陪伴，轻触展开，到点亮屏。支持提前记录、推迟提醒和断电暂停续计。
 
-这个仓库也记录一个有 C 语言基础的学习者，怎样借助 AI 从零上手 ESP32 和 FreeRTOS。目前已经看到示例界面，下一步是验证手指点下去后，程序究竟收到了什么。
+**[第二阶段总结｜界面、架构与实测](docs/第二阶段总结.md)** · [当前状态](docs/项目状态.md) · [试用清单](docs/TODO.md)
 
 ## 从一个熟悉的 C 函数开始
 
@@ -11,11 +11,11 @@
 I (2418) main_task: Returned from app_main()
 ```
 
-打开 [main.c](ESP32-S3-Touch-LCD-2.8-Test/main/main.c)，先找三个函数就够了。
+从 [main.c](ESP32-S3-Touch-LCD-2.8-Test/main/main.c) 跟到两个任务入口。
 
-1. **谁开始工作？** 在 `app_main()` 里找到 `lvgl_task_monitor()`。它调用 `xTaskCreatePinnedToCore()`，把函数名 `lvgl_task` 作为参数传进去。学过 C 的函数指针，就有了理解任务入口的起点。
-2. **谁继续工作？** 找到 `lvgl_task()` 的 `while (1)`。它反复调用 `lv_timer_handler()`，让图形库 LVGL 处理计时、输入和刷新。FreeRTOS 会独立调度已经创建的任务，所以 `app_main()` 返回后，这个循环仍能运行。
-3. **等待时谁能工作？** `vTaskDelay()` 让当前任务暂时等待，其他就绪任务可以运行。对照 `Driver_Loop()`，找找它每轮做什么、等多久。两个任务都在 Core 0，也能轮流工作。先读懂这两个循环，再研究是否有必要分配到不同核心。
+1. **谁开始工作？** `app_main()` 初始化板卡与队列，调用 `xTaskCreatePinnedToCore()` 把两个 C 函数交给 FreeRTOS，随后可以返回。
+2. **谁继续刷新？** [drink_ui_task()](ESP32-S3-Touch-LCD-2.8-Test/main/ui/drink_ui.c#L875) 取最新快照并调用 `lv_timer_handler()`，负责触摸、绘制和反馈。
+3. **为什么计时期间仍能点屏幕？** [diag_app_task()](ESP32-S3-Touch-LCD-2.8-Test/main/app/diag_comm.c#L114) 等待消息或超时。等待时即使 App 优先级比 UI 高，UI 也能在同一核运行。可以在诊断页观察双任务栈峰值。
 
 不必先读完芯片手册。遇到具体问题，可以让 AI 帮忙追踪函数，再自己用板子验证。例如：
 

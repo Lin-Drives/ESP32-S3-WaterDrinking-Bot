@@ -7,12 +7,15 @@
 #include "freertos/task.h"
 
 #include "diag_comm.h"
+#include "drink_clock_ble.h"
+#include "drink_rtc.h"
 #include "drink_timer_store.h"
 
 #define DIAG_SHORT_INTERVAL_MS INT64_C(10000)
 #define TIMER_CHECKPOINT_US INT64_C(60000000)
 
 static const char *TAG = "M2.5-app";
+static const char *CLOCK_TAG = "M3.1-clock";
 
 QueueHandle_t diag_events;
 QueueHandle_t diag_latest;
@@ -36,6 +39,106 @@ bool diag_comm_init(void)
 static int64_t interval_ms(drink_settings_t settings)
 {
     return settings.interval_minutes * INT64_C(60000);
+}
+
+/**
+ * @brief Refresh the local wall-clock snapshot from the RTC.
+ * @param[out] clock Latest valid reading, or an invalid reading on failure.
+ */
+static void read_calendar(drink_clock_reading_t *clock)
+{
+    static bool bus_ready;
+    static esp_err_t previous = ESP_FAIL;
+    esp_err_t result = ESP_OK;
+    if (!bus_ready) {
+        result = drink_rtc_init();
+        bus_ready = result == ESP_OK;
+    }
+    *clock = (drink_clock_reading_t){0};
+    if (bus_ready) result = drink_rtc_read(&clock->local);
+    clock->valid = result == ESP_OK;
+    if (result != previous) {
+        ESP_LOGI(CLOCK_TAG, "RTC read: %s", esp_err_to_name(result));
+        previous = result;
+    }
+}
+
+/**
+ * @brief Close the active BLE window and publish the resulting UI phase.
+ * @param[in,out] sync App-owned window state.
+ * @param[in] phase Status to display after closing.
+ */
+static void close_clock(drink_clock_sync_t *sync, drink_clock_phase_t phase)
+{
+    drink_clock_ble_close();
+    drink_clock_close(sync, phase);
+    ESP_LOGI(CLOCK_TAG, "window closed phase=%d", phase);
+}
+
+/**
+ * @brief Handle opening, cancellation, and explicit approval from the device UI.
+ * @param[in,out] snapshot App-owned snapshot.
+ * @param[in] event Local UI event that requested a clock operation.
+ * @param[in] now_ms Current monotonic time in milliseconds.
+ */
+static void process_clock(diag_snapshot_t *snapshot, const diag_event_t *event, int64_t now_ms)
+{
+    drink_clock_sync_t *sync = &snapshot->clock_sync;
+    if (snapshot->short_mode || event->short_mode) return;
+    switch (event->kind) {
+    case DIAG_EVENT_CLOCK_OPEN:
+        if (drink_clock_active(sync)) return;
+        drink_clock_open(sync, event->sequence, now_ms);
+        if (!drink_clock_ble_open(sync->deadline_ms)) {
+            close_clock(sync, DRINK_CLOCK_RADIO_ERROR);
+            return;
+        }
+        ESP_LOGI(CLOCK_TAG, "window opened");
+        break;
+    case DIAG_EVENT_CLOCK_CANCEL:
+        if (drink_clock_active(sync) && sync->request == event->clock_request) {
+            close_clock(sync, DRINK_CLOCK_IDLE);
+        }
+        break;
+    case DIAG_EVENT_CLOCK_CONFIRM: {
+        drink_datetime_t local;
+        if (!drink_clock_confirm(sync, event->clock_request, now_ms, &local)) {
+            if (sync->phase == DRINK_CLOCK_RTC_ERROR) close_clock(sync, DRINK_CLOCK_RTC_ERROR);
+            return;
+        }
+        drink_clock_ble_close();
+        esp_err_t result = drink_rtc_write(local, &snapshot->clock.local);
+        snapshot->clock.valid = result == ESP_OK;
+        sync->phase = snapshot->clock.valid ? DRINK_CLOCK_SAVED : DRINK_CLOCK_RTC_ERROR;
+        ESP_LOGI(CLOCK_TAG, "approved RTC write: %s", esp_err_to_name(result));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief Collect a BLE proposal or end a window at its monotonic deadline.
+ * @param[in,out] sync App-owned window state.
+ * @param[in] now_ms Current monotonic time in milliseconds.
+ * @param[in] interrupted True when a reminder or diagnostic interrupts the window.
+ */
+static void tick_clock(drink_clock_sync_t *sync, int64_t now_ms, bool interrupted)
+{
+    if (!drink_clock_active(sync)) return;
+    if (now_ms >= sync->deadline_ms || interrupted) {
+        close_clock(sync, interrupted ? DRINK_CLOCK_IDLE : DRINK_CLOCK_EXPIRED);
+        return;
+    }
+    if (sync->phase != DRINK_CLOCK_WAITING) return;
+    drink_datetime_t candidate;
+    int64_t received_ms;
+    drink_clock_ble_result_t result = drink_clock_ble_poll(&candidate, &received_ms);
+    if (result == DRINK_BLE_FAILED) close_clock(sync, DRINK_CLOCK_RADIO_ERROR);
+    if (result == DRINK_BLE_PROPOSAL && drink_clock_propose(sync, candidate, received_ms)) {
+        ESP_LOGI(CLOCK_TAG, "calendar proposal waiting for local approval");
+    }
 }
 
 /**
@@ -98,6 +201,8 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
             }
         }
         break;
+    default:
+        return;
     }
     snapshot->processed++;
     snapshot->last_kind = event->kind;
@@ -142,6 +247,7 @@ void diag_app_task(void *arg)
     int64_t next_tick = start + 1000000;
     int64_t next_checkpoint = start + TIMER_CHECKPOINT_US;
     drink_fsm_snapshot(&fsm, &snapshot.drink);
+    read_calendar(&snapshot.clock);
     ESP_LOGI(TAG, "start load=%d minutes=%u style=%d resumed=%d phase=%d deadline_ms=%lld",
              store.load_result, (unsigned)store.active.interval_minutes, store.active.style, resumed,
              snapshot.drink.phase, (long long)snapshot.drink.next_reminder_ms);
@@ -153,26 +259,42 @@ void diag_app_task(void *arg)
         int64_t wake = next_tick;
         if (drink_fsm_next_deadline(&fsm, &deadline_ms) && deadline_ms * 1000 < wake)
             wake = deadline_ms * 1000;
+        if (drink_clock_active(&snapshot.clock_sync)) {
+            int64_t clock_wake = snapshot.clock_sync.deadline_ms * 1000;
+            if (snapshot.clock_sync.phase == DRINK_CLOCK_WAITING && now + 100000 < clock_wake) {
+                clock_wake = now + 100000;
+            }
+            if (clock_wake < wake) wake = clock_wake;
+        }
         int64_t remaining = wake - now;
         TickType_t wait = remaining > 0 ? (TickType_t)((remaining + portTICK_PERIOD_MS * 1000 - 1) / (portTICK_PERIOD_MS * 1000)) : 0;
         diag_event_t event;
         bool received = xQueueReceive(diag_events, &event, wait) == pdTRUE;
-        if (received) process_event(&fsm, &daily, &store, &snapshot, &event);
+        bool clock_event = received && event.kind >= DIAG_EVENT_CLOCK_OPEN;
+        if (received && !clock_event) process_event(&fsm, &daily, &store, &snapshot, &event);
         now = esp_timer_get_time();
         drink_fsm_advance(&fsm, now / 1000);
+        drink_fsm_snapshot_t previous = snapshot.drink;
+        drink_fsm_snapshot(&fsm, &snapshot.drink);
+        bool clock_interrupted = snapshot.short_mode || snapshot.drink.phase == DRINK_FSM_REMINDING;
+        tick_clock(&snapshot.clock_sync, now / 1000, clock_interrupted);
+        if (clock_event) {
+            if (!clock_interrupted) process_clock(&snapshot, &event, now / 1000);
+            snapshot.clock_sequence = event.sequence;
+        }
+        now = esp_timer_get_time();
         if (now >= next_tick) {
             snapshot.seconds = (uint32_t)((now - start) / 1000000);
             next_tick = start + ((int64_t)snapshot.seconds + 1) * 1000000;
+            read_calendar(&snapshot.clock);
         }
-        drink_fsm_snapshot_t previous = snapshot.drink;
-        drink_fsm_snapshot(&fsm, &snapshot.drink);
         bool timer_changed = previous.phase != snapshot.drink.phase || previous.round != snapshot.drink.round ||
                              previous.interval_ms != snapshot.drink.interval_ms;
         if (!snapshot.short_mode && (timer_changed || now >= next_checkpoint)) {
             drink_timer_save(&timer_store, store.active.interval_minutes, &snapshot.drink);
             next_checkpoint = esp_timer_get_time() + TIMER_CHECKPOINT_US;
         }
-        if (received) {
+        if (received && !clock_event) {
             ESP_LOGI(TAG, "app seq=%lu kind=%d result=%d latency_us=%lld", (unsigned long)event.sequence,
                      event.kind, snapshot.result, (long long)(snapshot.processed_us - event.sent_us));
             if (event.kind == DIAG_EVENT_SAVE_SETTINGS) {

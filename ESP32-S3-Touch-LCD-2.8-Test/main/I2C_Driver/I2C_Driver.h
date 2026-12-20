@@ -17,6 +17,12 @@
 #define I2C_MASTER_TIMEOUT_MS       1000
 
 
+/**
+ * @brief Start the shared I2C bus without aborting on an error.
+ * @return ESP_OK when the board I2C bus is installed.
+ */
+esp_err_t I2C_Try_Init(void);
+
 void I2C_Init(void);
 // Reg addr is 8 bit
 esp_err_t I2C_Write(uint8_t Driver_addr, uint8_t Reg_addr, const uint8_t *Reg_data, uint32_t Length);

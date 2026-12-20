@@ -23,14 +23,25 @@ static esp_err_t i2c_master_init(void)
         .master.clk_speed = I2C_MASTER_FREQ_HZ,
     };
 
-    i2c_param_config(i2c_master_port, &conf);
+    esp_err_t result = i2c_param_config(i2c_master_port, &conf);
+    if (result != ESP_OK) return result;
 
     return i2c_driver_install(i2c_master_port, conf.mode, I2C_MASTER_RX_BUF_DISABLE, I2C_MASTER_TX_BUF_DISABLE, 0);
 }
+
+/**
+ * @brief Start the shared peripheral bus and report initialization failure.
+ * @return ESP_OK when the board I2C bus is installed.
+ */
+esp_err_t I2C_Try_Init(void)
+{
+    return i2c_master_init();
+}
+
 void I2C_Init(void)
 {
     /********************* I2C *********************/
-    ESP_ERROR_CHECK(i2c_master_init());
+    ESP_ERROR_CHECK(I2C_Try_Init());
     ESP_LOGI(I2C_TAG, "I2C initialized successfully");  
 }
 
