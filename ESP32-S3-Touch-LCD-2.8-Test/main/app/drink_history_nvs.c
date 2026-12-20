@@ -80,6 +80,31 @@ static drink_history_result_t read_value(void *context, unsigned key, void *valu
 }
 
 /**
+ * @brief Count the data entries in a blob before index and chunk headers.
+ * @param[in] size Blob byte count.
+ * @return Number of data entries.
+ */
+static size_t data_entries(size_t size)
+{
+    return (size + NVS_ENTRY_BYTES - 1) / NVS_ENTRY_BYTES;
+}
+
+/**
+ * @brief Leave allocation and shared reserves after the planned writes.
+ * @param[in] config Initialized NVS partition configuration.
+ * @param[in] entries Entries required before margins.
+ * @return Success or a capacity or storage error.
+ */
+static drink_history_result_t reserve_entries(const drink_history_nvs_t *config, size_t entries)
+{
+    nvs_stats_t stats;
+    esp_err_t error = nvs_get_stats(config->partition, &stats);
+    if (error != ESP_OK) return map_result(error);
+    return stats.available_entries >= entries + ALLOCATION_MARGIN_ENTRIES + SHARED_RESERVE_ENTRIES ?
+           DRINK_HISTORY_OK : DRINK_HISTORY_FULL;
+}
+
+/**
  * @brief Replace one versioned value while holding a margin for settings and timer writes.
  * @param[in] context NVS backend configuration.
  * @param[in] key Logical history key.
@@ -91,13 +116,8 @@ static drink_history_result_t write_value(void *context, unsigned key, const voi
 {
     const drink_history_nvs_t *config = context;
     if (key != DRINK_HISTORY_WITNESS_KEY) {
-        nvs_stats_t stats;
-        esp_err_t error = nvs_get_stats(config->partition, &stats);
-        if (error != ESP_OK) return map_result(error);
-        size_t entries = (size + NVS_ENTRY_BYTES - 1) / NVS_ENTRY_BYTES;
-        if (stats.available_entries < entries + ALLOCATION_MARGIN_ENTRIES + SHARED_RESERVE_ENTRIES) {
-            return DRINK_HISTORY_FULL;
-        }
+        drink_history_result_t result = reserve_entries(config, data_entries(size));
+        if (result != DRINK_HISTORY_OK) return result;
     }
 
     nvs_handle_t handle;
@@ -121,4 +141,20 @@ static drink_history_result_t write_value(void *context, unsigned key, const voi
 drink_history_backend_t drink_history_nvs_backend(drink_history_nvs_t *config)
 {
     return (drink_history_backend_t){ config, read_value, write_value };
+}
+
+/**
+ * @brief Account for the intent alongside a possible snapshot and rotation.
+ * @param[in] config Active NVS partition.
+ * @param[in] intent_bytes Encoded confirmation intent.
+ * @param[in] rotate True if a retention delta precedes the append.
+ * @return Success or an explicit budget or storage error.
+ */
+drink_history_result_t drink_history_nvs_reserve_confirmation(const drink_history_nvs_t *config,
+                                                             size_t intent_bytes, bool rotate)
+{
+    /* One chunk header and index per small blob, plus one witness entry for rotation. */
+    size_t entries = data_entries(DRINK_HISTORY_SNAPSHOT_BYTES) + data_entries(intent_bytes) + 2;
+    if (rotate) entries += data_entries(DRINK_HISTORY_DELTA_BYTES) + 3;
+    return reserve_entries(config, entries);
 }

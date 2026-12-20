@@ -9,9 +9,32 @@
 
 #include "diag_comm.h"
 #include "drink_clock_ble.h"
+#include "drink_confirmation.h"
 #include "drink_rtc.h"
 #include "drink_timer_store.h"
 #include "host_sdk.h"
+
+typedef struct {
+    size_t size;
+    unsigned char data[DRINK_HISTORY_SNAPSHOT_BYTES];
+} blob_t;
+
+typedef enum {
+    WRITE_NONE,
+    WRITE_INTENT,
+    WRITE_BASE,
+    WRITE_DELTA,
+    WRITE_WITNESS,
+    WRITE_TIMER,
+    ERASE_INTENT,
+} write_kind_t;
+
+typedef enum {
+    STAGE_NONE,
+    STAGE_SETTINGS,
+    STAGE_TIMER,
+    STAGE_INTAKE,
+} staged_key_t;
 
 static struct {
     esp_err_t init_error;
@@ -22,13 +45,27 @@ static struct {
     uint32_t stored;
     uint32_t staged;
     bool has_timer;
-    bool staging_timer;
+    staged_key_t staged_key;
+    bool has_intake;
+    uint64_t intake_stored;
     uint64_t timer_stored;
-    uint64_t timer_staged;
+    uint64_t staged_u64;
     unsigned timer_writes;
+    unsigned intake_writes;
     unsigned writes;
     unsigned commits;
+    blob_t blobs[DRINK_HISTORY_WITNESS_KEY + 2];
+    blob_t staged_blob;
+    blob_t *target;
+    write_kind_t staged_kind;
+    write_kind_t fault;
+    bool persist_on_error;
+    bool out_of_space;
+    unsigned intent_writes;
 } flash;
+
+#define HISTORY_HANDLE 3
+#define INTENT_INDEX (DRINK_HISTORY_WITNESS_KEY + 1)
 
 typedef struct {
     int64_t seconds;
@@ -36,6 +73,7 @@ typedef struct {
     bool offer_clock;
     bool fail_clock_read;
     esp_err_t write_error;
+    drink_datetime_t calendar;
     diag_event_t event;
 } scripted_step_t;
 
@@ -43,6 +81,7 @@ static struct {
     int64_t ble_deadline_ms;
     bool offer;
     bool fail_read;
+    bool trusted;
     unsigned writes;
     drink_datetime_t value;
 } clock_fixture;
@@ -101,6 +140,17 @@ static const scripted_step_t clock_script[] = {
     { .seconds = 80, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 10, .round = 1, .short_mode = true } },
 };
 
+static const scripted_step_t intake_script[] = {
+    { .seconds = 1, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 1, .intake = {3000, 250} } },
+    { .seconds = 2, .write_error = ESP_FAIL,
+      .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 2, .intake = {4000, 500} } },
+    { .seconds = 3, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 3, .short_mode = true } },
+    { .seconds = 4, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 4, .intake = {4000, 500} } },
+    { .seconds = 5, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 5 } },
+    { .seconds = 6, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 6, .intake = {4000, 250} } },
+    { .seconds = 7, .event = { .kind = DIAG_EVENT_PING, .sequence = 7 } },
+};
+
 static int event_queue;
 static int snapshot_queue;
 static const scripted_step_t *timeline = script;
@@ -108,8 +158,10 @@ static size_t timeline_length = SCRIPT_LENGTH;
 static size_t step;
 static size_t published;
 static int64_t clock_us;
-static diag_snapshot_t snapshots[SCRIPT_LENGTH + 1];
-static unsigned timer_writes_by_snapshot[SCRIPT_LENGTH + 1];
+#define SNAPSHOT_LIMIT 32
+
+static diag_snapshot_t snapshots[SNAPSHOT_LIMIT];
+static unsigned timer_writes_by_snapshot[SNAPSHOT_LIMIT];
 static jmp_buf stop_task;
 
 /** @brief Simulate NVS initialization.
@@ -128,9 +180,111 @@ esp_err_t nvs_flash_init(void)
  */
 esp_err_t nvs_open(const char *name, nvs_open_mode_t mode, nvs_handle_t *handle)
 {
-    assert(strcmp(name, "drink") == 0 && flash.init_error == ESP_OK);
-    if (mode == NVS_READONLY && !flash.has_record && !flash.has_timer) return ESP_ERR_NVS_NOT_FOUND;
+    if (flash.init_error != ESP_OK) return flash.init_error;
+    if (strcmp(name, "drink_hist") == 0) {
+        *handle = mode + HISTORY_HANDLE;
+        return ESP_OK;
+    }
+    assert(strcmp(name, "drink") == 0);
+    if (mode == NVS_READONLY && !flash.has_record && !flash.has_timer && !flash.has_intake && !flash.blobs[INTENT_INDEX].size) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
     *handle = mode + 1;
+    return ESP_OK;
+}
+
+/** @brief Open a namespace through a partition-specific handle.
+ * @param[in] partition Test partition.
+ * @param[in] name Namespace.
+ * @param[in] mode Read or write access.
+ * @param[out] handle Open handle.
+ * @return Lookup result.
+ */
+esp_err_t nvs_open_from_partition(const char *partition, const char *name, nvs_open_mode_t mode, nvs_handle_t *handle)
+{
+    (void)partition;
+    return nvs_open(name, mode, handle);
+}
+
+/** @brief Supply the capacity gate with a simulated budget.
+ * @param[in] partition Test partition.
+ * @param[out] stats Available entries.
+ * @return ESP_OK for the test partition.
+ */
+esp_err_t nvs_get_stats(const char *partition, nvs_stats_t *stats)
+{
+    (void)partition;
+    stats->available_entries = flash.out_of_space ? 0 : 300;
+    return ESP_OK;
+}
+
+/** @brief Locate the persistent value used by either NVS adapter.
+ * @param[in] handle Open namespace handle.
+ * @param[in] key Key inside that namespace.
+ * @return Backing fixture blob.
+ */
+static blob_t *lookup_blob(nvs_handle_t handle, const char *key)
+{
+    if (handle < HISTORY_HANDLE) {
+        assert(strcmp(key, "confirm") == 0);
+        return &flash.blobs[INTENT_INDEX];
+    }
+    if (strcmp(key, "base") == 0) return &flash.blobs[0];
+    if (strcmp(key, "rev") == 0) return &flash.blobs[DRINK_HISTORY_WITNESS_KEY];
+    assert(strlen(key) == 3 && key[0] == 'd');
+    unsigned delta = (unsigned)(key[1] - '0') * 10 + (unsigned)(key[2] - '0');
+    assert(delta > 0 && delta <= DRINK_HISTORY_DELTA_SLOTS);
+    return &flash.blobs[delta];
+}
+
+/** @brief Read the last committed blob.
+ * @param[in] handle Open handle.
+ * @param[in] key Blob key.
+ * @param[out] value Destination buffer.
+ * @param[in,out] size Capacity and resulting byte count.
+ * @return Lookup or size result.
+ */
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t *size)
+{
+    const blob_t *blob = lookup_blob(handle, key);
+    if (!blob->size) return ESP_ERR_NVS_NOT_FOUND;
+    if (*size < blob->size) return ESP_ERR_NVS_INVALID_LENGTH;
+    *size = blob->size;
+    memcpy(value, blob->data, blob->size);
+    return ESP_OK;
+}
+
+/** @brief Stage a blob replacement and identify its confirmation phase.
+ * @param[in] handle Open write handle.
+ * @param[in] key Blob key.
+ * @param[in] value Blob bytes.
+ * @param[in] size Byte count.
+ * @return ESP_OK after staging.
+ */
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t size)
+{
+    assert(size <= sizeof(flash.staged_blob.data));
+    flash.target = lookup_blob(handle, key);
+    flash.staged_blob.size = size;
+    memcpy(flash.staged_blob.data, value, size);
+    flash.staged_kind = handle < HISTORY_HANDLE ? WRITE_INTENT :
+                        key[0] == 'b' ? WRITE_BASE : key[0] == 'r' ? WRITE_WITNESS : WRITE_DELTA;
+    if (flash.staged_kind == WRITE_INTENT) ++flash.intent_writes;
+    return ESP_OK;
+}
+
+/** @brief Stage removal of the completed intent.
+ * @param[in] handle Open write handle.
+ * @param[in] key Intent key.
+ * @return Success or absent intent.
+ */
+esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
+{
+    blob_t *target = lookup_blob(handle, key);
+    if (!target->size) return ESP_ERR_NVS_NOT_FOUND;
+    flash.target = target;
+    flash.staged_blob.size = 0;
+    flash.staged_kind = ERASE_INTENT;
     return ESP_OK;
 }
 
@@ -149,16 +303,26 @@ esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value)
     return ESP_OK;
 }
 
-/** @brief Return the timer record or an injected read error.
+/** @brief Return a timer or intake record, with injected read failures.
  * @param[in] handle Read-only test handle.
- * @param[in] key Expected timer key.
+ * @param[in] key Requested 64-bit record key.
  * @param[out] value Receives the raw timer record.
  * @return Injected status or record availability.
  */
 esp_err_t nvs_get_u64(nvs_handle_t handle, const char *key, uint64_t *value)
 {
-    assert(handle == NVS_READONLY + 1 && strcmp(key, "timer") == 0);
+    if (handle == HISTORY_HANDLE + NVS_READONLY) {
+        size_t size = sizeof(*value);
+        return nvs_get_blob(handle, key, value, &size);
+    }
+    assert(handle == NVS_READONLY + 1);
     if (flash.read_error != ESP_OK) return flash.read_error;
+    if (strcmp(key, "intake") == 0) {
+        if (!flash.has_intake) return ESP_ERR_NVS_NOT_FOUND;
+        *value = flash.intake_stored;
+        return ESP_OK;
+    }
+    assert(strcmp(key, "timer") == 0);
     if (!flash.has_timer) return ESP_ERR_NVS_NOT_FOUND;
     *value = flash.timer_stored;
     return ESP_OK;
@@ -174,23 +338,31 @@ esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value)
 {
     assert(handle == NVS_READWRITE + 1 && strcmp(key, "settings") == 0);
     flash.writes++;
-    flash.staging_timer = false;
+    flash.staged_key = STAGE_SETTINGS;
     flash.staged = value;
     return flash.write_error;
 }
 
-/** @brief Stage a timer record and count the attempt.
+/** @brief Stage a timer or intake record and count the attempt.
  * @param[in] handle Read/write test handle.
- * @param[in] key Expected timer key.
+ * @param[in] key Requested 64-bit record key.
  * @param[in] value Raw timer record to stage.
  * @return Injected status.
  */
 esp_err_t nvs_set_u64(nvs_handle_t handle, const char *key, uint64_t value)
 {
-    assert(handle == NVS_READWRITE + 1 && strcmp(key, "timer") == 0);
-    flash.timer_writes++;
-    flash.staging_timer = true;
-    flash.timer_staged = value;
+    if (handle == HISTORY_HANDLE + NVS_READWRITE) return nvs_set_blob(handle, key, &value, sizeof(value));
+    assert(handle == NVS_READWRITE + 1);
+    if (strcmp(key, "intake") == 0) {
+        ++flash.intake_writes;
+        flash.staged_key = STAGE_INTAKE;
+    } else {
+        assert(strcmp(key, "timer") == 0);
+        ++flash.timer_writes;
+        flash.staged_key = STAGE_TIMER;
+        flash.staged_kind = WRITE_TIMER;
+    }
+    flash.staged_u64 = value;
     return flash.write_error;
 }
 
@@ -200,20 +372,33 @@ esp_err_t nvs_set_u64(nvs_handle_t handle, const char *key, uint64_t value)
  */
 esp_err_t nvs_commit(nvs_handle_t handle)
 {
-    assert(handle == NVS_READWRITE + 1 && flash.write_error == ESP_OK);
-    if (flash.staging_timer) {
-        if (flash.commit_error == ESP_OK) {
-            flash.timer_stored = flash.timer_staged;
-            flash.has_timer = true;
-        }
-        return flash.commit_error;
+    assert(handle == NVS_READWRITE + 1 || handle == HISTORY_HANDLE + NVS_READWRITE);
+    bool fault = flash.staged_kind != WRITE_NONE && flash.fault == flash.staged_kind;
+    bool persists = !fault || flash.persist_on_error;
+    if (flash.target != NULL) {
+        if (persists) *flash.target = flash.staged_blob;
+        return fault ? ESP_FAIL : ESP_OK;
     }
-    flash.commits++;
-    if (flash.commit_error == ESP_OK) {
+    if (handle == HISTORY_HANDLE + NVS_READWRITE) return ESP_OK;
+    if (flash.staged_key == STAGE_SETTINGS) ++flash.commits;
+    if (!persists || flash.commit_error != ESP_OK) return fault ? ESP_FAIL : flash.commit_error;
+    switch (flash.staged_key) {
+    case STAGE_NONE:
+        break;
+    case STAGE_SETTINGS:
         flash.stored = flash.staged;
         flash.has_record = true;
+        break;
+    case STAGE_TIMER:
+        flash.timer_stored = flash.staged_u64;
+        flash.has_timer = true;
+        break;
+    case STAGE_INTAKE:
+        flash.intake_stored = flash.staged_u64;
+        flash.has_intake = true;
+        break;
     }
-    return flash.commit_error;
+    return fault ? ESP_FAIL : ESP_OK;
 }
 
 /** @brief Check that the closed handle was issued by the fixture.
@@ -221,7 +406,12 @@ esp_err_t nvs_commit(nvs_handle_t handle)
  */
 void nvs_close(nvs_handle_t handle)
 {
-    assert(handle == NVS_READONLY + 1 || handle == NVS_READWRITE + 1);
+    assert(handle >= NVS_READONLY + 1 && handle <= NVS_READWRITE + HISTORY_HANDLE);
+    if (handle == NVS_READWRITE + 1 || handle == NVS_READWRITE + HISTORY_HANDLE) {
+        flash.target = NULL;
+        flash.staged_kind = WRITE_NONE;
+        flash.staged_key = STAGE_NONE;
+    }
 }
 
 /** @brief Provide placeholder error text.
@@ -283,6 +473,10 @@ int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
     flash.write_error = timeline[step].write_error;
     clock_fixture.offer = timeline[step].offer_clock;
     clock_fixture.fail_read = timeline[step].fail_clock_read;
+    if (drink_datetime_valid(timeline[step].calendar)) {
+        clock_fixture.trusted = true;
+        clock_fixture.value = timeline[step].calendar;
+    }
     *(diag_event_t *)item = timeline[step].event;
     ((diag_event_t *)item)->sent_us = clock_us;
     return timeline[step++].timeout ? 0 : pdTRUE;
@@ -295,7 +489,7 @@ int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
  */
 int xQueueOverwrite(QueueHandle_t queue, const void *item)
 {
-    assert(queue == &snapshot_queue && published <= SCRIPT_LENGTH);
+    assert(queue == &snapshot_queue && published < SNAPSHOT_LIMIT);
     timer_writes_by_snapshot[published] = flash.timer_writes;
     snapshots[published++] = *(const diag_snapshot_t *)item;
     return pdTRUE;
@@ -334,7 +528,7 @@ esp_err_t drink_rtc_init(void)
  */
 esp_err_t drink_rtc_read(drink_datetime_t *local)
 {
-    if (clock_fixture.writes == 0 || clock_fixture.fail_read) return ESP_FAIL;
+    if ((!clock_fixture.trusted && clock_fixture.writes == 0) || clock_fixture.fail_read) return ESP_FAIL;
     *local = clock_fixture.value;
     return ESP_OK;
 }
@@ -537,7 +731,7 @@ static void timer_checkpoints(void)
     drink_fsm_snapshot_t alert = snapshots[0].drink;
     alert.phase = DRINK_FSM_REMINDING;
     drink_timer_save(&store, 60, &alert);
-    assert(flash.timer_writes == 2 && store.last_saved == last && flash.timer_stored == last);
+    assert(flash.timer_writes == 2 && store.last_saved == 0 && flash.timer_stored == last);
     flash.commit_error = ESP_OK;
     drink_timer_save(&store, 60, &alert);
     assert(drink_timer_load(&store, 60, &checkpoint));
@@ -574,6 +768,457 @@ static void clock_timing(void)
     assert(snapshots[14].drink.confirmed_count == 1 && snapshots[14].drink.next_reminder_ms == 90000);
 }
 
+/** @brief Advance a healthy or recovering transaction to an idle, opened epoch.
+ * @param[in,out] confirmation Transaction state.
+ * @param[in,out] timer Timer store initialized from persistent fixture data.
+ */
+static void settle_confirmation(drink_confirmation_t *confirmation, drink_timer_store_t *timer)
+{
+    for (unsigned step_number = 0; step_number < 12; ++step_number) {
+        if (confirmation->stage == DRINK_CONFIRM_IDLE && confirmation->boot != 0 &&
+            confirmation->history != NULL) return;
+        assert(drink_confirmation_step(confirmation, timer, 60) == DRINK_HISTORY_OK);
+    }
+    assert(false);
+}
+
+/** @brief Restart with only the durable bytes left by the preceding run.
+ * @param[in,out] confirmation Transaction to discard and recreate.
+ * @param[out] timer Timer store to reload from NVS.
+ */
+static void restart_confirmation(drink_confirmation_t *confirmation, drink_timer_store_t *timer)
+{
+    drink_confirmation_reopen(confirmation);
+    *confirmation = (drink_confirmation_t){0};
+    drink_fsm_checkpoint_t checkpoint;
+    assert(drink_timer_load(timer, 60, &checkpoint));
+}
+
+/** @brief Begin a transaction fixture with a legacy timer and ready history.
+ * @param[out] confirmation New history transaction.
+ * @param[out] timer Loaded timer store.
+ */
+static void start_confirmation(drink_confirmation_t *confirmation, drink_timer_store_t *timer)
+{
+    memset(&flash, 0, sizeof(flash));
+    flash.has_timer = true;
+    flash.timer_stored = UINT64_C(0xD8013C00000003E8);
+    *confirmation = (drink_confirmation_t){0};
+    restart_confirmation(confirmation, timer);
+    settle_confirmation(confirmation, timer);
+}
+
+/** @brief Exercise the real confirmation, history and timer adapters at one write boundary.
+ * @param[in] fault Commit to interrupt.
+ * @param[in] persist Whether the interrupted commit reached storage before failing.
+ */
+static void fault_at_confirmation_write(write_kind_t fault, bool persist)
+{
+    drink_confirmation_t confirmation;
+    drink_timer_store_t timer;
+    start_confirmation(&confirmation, &timer);
+    drink_clock_reading_t at_acceptance = { true, { { 2026, 12, 20 }, 23, 59, 59 } };
+    /* Filling 16 revisions forces a snapshot replacement during the next append. */
+    for (unsigned i = 0; i < 15; ++i) {
+        assert(drink_confirmation_prepare(&confirmation, &timer, 60, i, &at_acceptance,
+                                          DRINK_HISTORY_EARLY, 0) == DRINK_HISTORY_OK);
+        settle_confirmation(&confirmation, &timer);
+    }
+    flash.timer_stored = UINT64_C(0xD8013C00000003E8);
+    assert(drink_timer_load(&timer, 60, &(drink_fsm_checkpoint_t){0}));
+    flash.fault = fault;
+    flash.persist_on_error = persist;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 991, &at_acceptance,
+                                      DRINK_HISTORY_REMINDER, 500) == DRINK_HISTORY_OK);
+    const drink_history_id_t original_id = confirmation.event.id;
+    drink_history_result_t result = DRINK_HISTORY_OK;
+    for (unsigned i = 0; i < 6 && result == DRINK_HISTORY_OK; ++i) {
+        result = drink_confirmation_step(&confirmation, &timer, 60);
+    }
+    assert(result == DRINK_HISTORY_IO && confirmation.stage != DRINK_CONFIRM_IDLE);
+    bool accepted = fault != WRITE_INTENT || persist;
+
+    flash.fault = WRITE_NONE;
+    for (unsigned i = 0; i < 3; ++i) {
+        restart_confirmation(&confirmation, &timer);
+        assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_OK);
+        if (accepted && (fault != ERASE_INTENT || !persist)) {
+            assert(confirmation.stage == DRINK_CONFIRM_APPEND && confirmation.boot == 0);
+            assert(confirmation.event.id.boot == original_id.boot &&
+                   confirmation.event.id.sequence == original_id.sequence);
+            assert(confirmation.event.amount_ml == 500);
+            assert(confirmation.event.when.monotonic_ms == 991 && confirmation.event.when.local.second == 59);
+        } else {
+            assert(confirmation.stage == DRINK_CONFIRM_IDLE);
+        }
+    }
+    settle_confirmation(&confirmation, &timer);
+    assert(flash.blobs[INTENT_INDEX].size == 0 && flash.intent_writes == 16);
+    assert(confirmation.boot == original_id.boot + 1);
+    drink_history_day_t day;
+    assert(drink_history_day(confirmation.history, at_acceptance.local.date, &day) == DRINK_HISTORY_OK);
+    assert(day.count == (accepted ? 16U : 15U) && day.measured_count == (accepted ? 1U : 0U) &&
+           day.total_ml == (accepted ? 500U : 0U));
+    drink_history_event_t detail;
+    assert(drink_history_detail(confirmation.history, at_acceptance.local.date, 0, &detail) == DRINK_HISTORY_OK);
+    assert(detail.id.sequence == (accepted ? original_id.sequence : original_id.sequence - 1));
+    assert(detail.source == (accepted ? DRINK_HISTORY_REMINDER : DRINK_HISTORY_EARLY));
+    assert(detail.amount_ml == (accepted ? 500U : 0U));
+    drink_fsm_checkpoint_t saved;
+    assert(drink_timer_load(&timer, 60, &saved) && saved.phase == DRINK_FSM_COUNTING);
+    assert(saved.remaining_ms == (accepted ? 3600000 : 1000));
+    restart_confirmation(&confirmation, &timer);
+    settle_confirmation(&confirmation, &timer);
+    assert(drink_history_day(confirmation.history, at_acceptance.local.date, &day) == DRINK_HISTORY_OK);
+    assert(day.count == (accepted ? 16U : 15U));
+    drink_confirmation_reopen(&confirmation);
+}
+
+/** @brief Verify in-process retries, conservative reclamation and unknown-date capacity.
+ */
+static void confirmation_capacity_and_retry(void)
+{
+    drink_confirmation_t confirmation;
+    drink_timer_store_t timer;
+    start_confirmation(&confirmation, &timer);
+    drink_clock_reading_t clock = { true, { { 2026, 12, 1 }, 12, 0, 0 } };
+    flash.out_of_space = true;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 0, &clock, DRINK_HISTORY_EARLY, 0) ==
+           DRINK_HISTORY_FULL);
+    assert(flash.intent_writes == 0 && confirmation.stage == DRINK_CONFIRM_IDLE);
+    flash.out_of_space = false;
+
+    /* A failed intent known to be absent leaves the ID available to a later tap. */
+    flash.fault = WRITE_INTENT;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 0, &clock, DRINK_HISTORY_EARLY, 0) == DRINK_HISTORY_OK);
+    assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_IO);
+    assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_NOT_FOUND);
+    assert(confirmation.stage == DRINK_CONFIRM_IDLE);
+    flash.fault = WRITE_NONE;
+
+    for (uint8_t date = 1; date <= 7; ++date) {
+        clock.local.date.day = date;
+        assert(drink_confirmation_prepare(&confirmation, &timer, 60, date, &clock,
+                                          DRINK_HISTORY_EARLY, 0) == DRINK_HISTORY_OK);
+        settle_confirmation(&confirmation, &timer);
+    }
+    clock.local.date.day = 8;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 8, &clock, DRINK_HISTORY_EARLY, 0) == DRINK_HISTORY_OK);
+    assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_OK);
+    uint64_t same_boot = confirmation.boot;
+    flash.fault = WRITE_WITNESS;
+    flash.persist_on_error = true;
+    assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_IO);
+    flash.fault = WRITE_NONE;
+    settle_confirmation(&confirmation, &timer);
+    assert(confirmation.boot == same_boot);
+    drink_history_day_t day;
+    assert(drink_history_day(confirmation.history, (drink_local_date_t){ 2026, 12, 1 }, &day) ==
+           DRINK_HISTORY_EXPIRED);
+    assert(drink_history_day(confirmation.history, clock.local.date, &day) == DRINK_HISTORY_OK && day.count == 1);
+    clock.local.date.day = 1;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 9, &clock, DRINK_HISTORY_EARLY, 0) ==
+           DRINK_HISTORY_EXPIRED);
+
+    clock.valid = false;
+    for (unsigned i = 0; i < DRINK_HISTORY_MAX_PENDING; ++i) {
+        assert(drink_confirmation_prepare(&confirmation, &timer, 60, 10 + i, &clock, DRINK_HISTORY_EARLY, 0) ==
+               DRINK_HISTORY_OK);
+        settle_confirmation(&confirmation, &timer);
+    }
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 100, &clock, DRINK_HISTORY_EARLY, 0) ==
+           DRINK_HISTORY_FULL);
+    drink_confirmation_reopen(&confirmation);
+}
+
+/** @brief Send daily commands through the App and check midnight, rollback and short-mode isolation. */
+static void app_daily_confirmation(void)
+{
+    static const scripted_step_t daily_script[] = {
+        { .seconds = 1, .timeout = true, .calendar = { { 2026, 12, 20 }, 23, 59, 59 } },
+        { .seconds = 2, .calendar = { { 2026, 12, 21 }, 0, 0, 0 },
+          .event = { .kind = DIAG_EVENT_CONFIRM, .round = 1, .sequence = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_CONFIRM, .round = 1, .sequence = 1 } },
+        { .seconds = 4, .event = { .kind = DIAG_EVENT_SNOOZE, .round = 1, .sequence = 2 } },
+        { .seconds = 5, .timeout = true },
+        { .seconds = 6, .timeout = true },
+        { .seconds = 7, .timeout = true, .calendar = { { 2026, 12, 20 }, 23, 0, 0 } },
+        { .seconds = 8, .timeout = true, .calendar = { { 2026, 12, 21 }, 0, 0, 6 } },
+        { .seconds = 9, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 3, .short_mode = true } },
+        { .seconds = 10, .event = { .kind = DIAG_EVENT_CONFIRM, .round = 1, .sequence = 4, .short_mode = true } },
+        { .seconds = 11, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 5 } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    flash.has_timer = true;
+    flash.timer_stored = UINT64_C(0xD8013C00000003E8);
+    clock_fixture.trusted = true;
+    clock_fixture.value = (drink_datetime_t){ { 2026, 12, 20 }, 23, 59, 58 };
+    timeline = daily_script;
+    timeline_length = sizeof(daily_script) / sizeof(daily_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(snapshots[1].drink.phase == DRINK_FSM_REMINDING);
+    for (unsigned i = 2; i <= 5; ++i) {
+        assert(snapshots[i].record_status == DIAG_RECORD_WAITING && !snapshots[i].has_confirm_result);
+        assert(snapshots[i].drink.round == 1 && snapshots[i].drink.confirmed_count == 0);
+    }
+    assert(snapshots[6].confirm_result == DRINK_FSM_OK && snapshots[6].confirm_sequence == 1);
+    assert(snapshots[6].today_available && snapshots[6].today_count == 1 && snapshots[6].pending_count == 0);
+    assert(snapshots[6].drink.round == 2 && snapshots[6].drink.next_reminder_ms == 3602000);
+    assert(snapshots[7].today_available && snapshots[7].today_count == 0);
+    assert(snapshots[8].today_available && snapshots[8].today_count == 1);
+    assert(!snapshots[10].today_available && snapshots[10].drink.confirmed_count == 1);
+    assert(snapshots[11].today_available && snapshots[11].today_count == 1 &&
+           snapshots[11].drink.next_reminder_ms == 3602000 && flash.intent_writes == 1);
+    assert(snapshots[11].today.count == 1 && snapshots[11].today.measured_count == 0);
+}
+
+/** @brief Verify same-boot first calibration backfills a pending event without changing its timer. */
+static void app_first_clock_backfill(void)
+{
+    static const scripted_step_t backfill_script[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_CONFIRM, .round = 1, .sequence = 1 } },
+        { .seconds = 3, .timeout = true },
+        { .seconds = 4, .timeout = true },
+        { .seconds = 5, .timeout = true },
+        { .seconds = 6, .timeout = true },
+        { .seconds = 7, .timeout = true, .calendar = { { 2026, 12, 21 }, 0, 0, 3 } },
+        { .seconds = 8, .timeout = true, .calendar = { { 2026, 12, 20 }, 23, 0, 0 } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    timeline = backfill_script;
+    timeline_length = sizeof(backfill_script) / sizeof(backfill_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(!snapshots[6].today_available && snapshots[6].pending_count == 1);
+    assert(snapshots[7].today_available && snapshots[7].today_count == 0 && snapshots[7].pending_count == 0);
+    assert(snapshots[8].today_available && snapshots[8].today_count == 1);
+    assert(snapshots[8].drink.next_reminder_ms == snapshots[6].drink.next_reminder_ms);
+}
+
+/** @brief Recover an unacknowledged old-boot confirmation through the App startup path. */
+static void app_replays_old_intent(void)
+{
+    static const scripted_step_t recovery_script[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .timeout = true },
+        { .seconds = 3, .timeout = true },
+        { .seconds = 4, .timeout = true, .calendar = { { 2026, 12, 21 }, 0, 0, 3 } },
+        { .seconds = 5, .timeout = true },
+    };
+    drink_confirmation_t confirmation;
+    drink_timer_store_t timer;
+    start_confirmation(&confirmation, &timer);
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 987, NULL, DRINK_HISTORY_EARLY, 250) == DRINK_HISTORY_OK);
+    assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_OK);
+    drink_confirmation_reopen(&confirmation);
+    /* V1 has the same size, but the serving bytes were reserved. */
+    flash.blobs[INTENT_INDEX].data[20] = 1;
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    timeline = recovery_script;
+    timeline_length = sizeof(recovery_script) / sizeof(recovery_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(snapshots[0].record_status == DIAG_RECORD_RECOVERING && snapshots[0].drink.next_reminder_ms == 1000);
+    assert(snapshots[3].drink.next_reminder_ms == 3603000 && snapshots[3].record_status == DIAG_RECORD_IDLE);
+    assert(snapshots[5].today_available && snapshots[5].today_count == 0 && snapshots[5].pending_count == 1);
+    assert(!snapshots[5].has_confirm_result && snapshots[5].drink.round == 1 && flash.intent_writes == 1);
+    restart_confirmation(&confirmation, &timer);
+    settle_confirmation(&confirmation, &timer);
+    drink_history_event_t pending;
+    assert(drink_history_pending(confirmation.history, 0, &pending) == DRINK_HISTORY_OK);
+    assert(pending.amount_ml == 0);
+    drink_confirmation_reopen(&confirmation);
+}
+
+/** @brief Keep the old countdown and report an unsuccessful intent write to the requesting UI. */
+static void app_rejects_unwritten_confirmation(void)
+{
+    static const scripted_step_t failed_script[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_CONFIRM, .round = 1, .sequence = 1 } },
+        { .seconds = 3, .timeout = true },
+        { .seconds = 8, .timeout = true },
+    };
+    memset(&flash, 0, sizeof(flash));
+    flash.fault = WRITE_INTENT;
+    timeline = failed_script;
+    timeline_length = sizeof(failed_script) / sizeof(failed_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(snapshots[3].record_status == DIAG_RECORD_RECOVERING && !snapshots[3].has_confirm_result);
+    assert(snapshots[4].record_status == DIAG_RECORD_FAILED && snapshots[4].has_confirm_result &&
+           snapshots[4].confirm_sequence == 1 && snapshots[4].confirm_result == DRINK_FSM_INVALID);
+    assert(snapshots[4].drink.next_reminder_ms == 3600000 && snapshots[4].drink.confirmed_count == 0);
+    assert(flash.blobs[INTENT_INDEX].size == 0);
+}
+
+/** @brief Drive intake save requests through the production App queue and restart the task. */
+static void intake_events(void)
+{
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    timeline = intake_script;
+    timeline_length = sizeof(intake_script) / sizeof(intake_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(published == timeline_length + 1 && flash.intake_writes == 3 && flash.writes == 0);
+    assert(snapshots[0].intake_load_result == DRINK_INTAKE_MISSING);
+    assert(snapshots[1].intake_save_result == DRINK_INTAKE_SAVED && snapshots[1].intake.goal_ml == 3000);
+    assert(snapshots[2].intake_save_result == DRINK_INTAKE_WRITE_FAILED && snapshots[2].intake.amount_ml == 250);
+    assert(snapshots[3].today.status == DRINK_INTAKE_TODAY_DIAGNOSTIC);
+    assert(snapshots[4].intake_save_result == DRINK_INTAKE_TEST_MODE && snapshots[4].intake.goal_ml == 3000);
+    assert(snapshots[6].intake_save_result == DRINK_INTAKE_SAVED && snapshots[6].intake.goal_ml == 4000);
+    assert(snapshots[7].intake_save_sequence == 6 && snapshots[7].drink.next_reminder_ms ==
+           snapshots[0].drink.next_reminder_ms);
+    assert(snapshots[7].settings.interval_minutes == DRINK_SETTINGS_DEFAULT_MINUTES);
+
+    timeline_length = step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(published == 1 && flash.intake_writes == 3);
+    assert(snapshots[0].intake_load_result == DRINK_INTAKE_LOADED);
+    assert(snapshots[0].intake.goal_ml == 4000 && snapshots[0].intake.amount_ml == 250);
+    assert(snapshots[0].today.status == DRINK_INTAKE_TODAY_UNDATED);
+}
+
+/**
+ * @brief Run the real App queue until the scripted steps have each produced a snapshot.
+ * @param[in] steps Simulated arrivals and calendar changes.
+ * @param[in] length Number of scripted steps.
+ */
+static void run_intake_timeline(const scripted_step_t *steps, size_t length)
+{
+    timeline = steps;
+    timeline_length = length;
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(published == length + 1);
+}
+
+/** @brief Verify serving capture, reboot replay, day projection and diagnostic isolation together. */
+static void app_combined_intake_and_recovery(void)
+{
+    static const scripted_step_t first_drink[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 1, .intake = {4000, 250} } },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 1 } },
+        { .seconds = 4, .timeout = true },
+        { .seconds = 5, .timeout = true },
+        { .seconds = 6, .timeout = true },
+        { .seconds = 7, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 3, .intake = {4000, 500} } },
+    };
+    static const scripted_step_t interrupted_drink[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 1, .round = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 2, .intake = {4000, 2000} } },
+        { .seconds = 4, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 1, .round = 1 } },
+        { .seconds = 5, .timeout = true },
+        { .seconds = 6, .timeout = true },
+    };
+    static const scripted_step_t replay_and_progress[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .timeout = true },
+        { .seconds = 3, .timeout = true },
+        { .seconds = 4, .timeout = true },
+        { .seconds = 5, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 1, .round = 1 } },
+        { .seconds = 6, .timeout = true },
+        { .seconds = 7, .timeout = true },
+        { .seconds = 8, .timeout = true },
+        { .seconds = 9, .timeout = true },
+        { .seconds = 10, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 2 } },
+        { .seconds = 11, .timeout = true },
+        { .seconds = 12, .timeout = true },
+        { .seconds = 13, .timeout = true },
+        { .seconds = 14, .timeout = true },
+        { .seconds = 15, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 3, .round = 2 } },
+        { .seconds = 16, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 4, .short_mode = true } },
+        { .seconds = 17, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 5, .round = 1, .short_mode = true } },
+        { .seconds = 18, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 6, .intake = {0, 0} } },
+        { .seconds = 19, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 7 } },
+        { .seconds = 20, .timeout = true, .calendar = { { 2026, 12, 22 }, 0, 0, 0 } },
+        { .seconds = 21, .timeout = true, .calendar = { { 2026, 12, 20 }, 23, 0, 0 } },
+        { .seconds = 22, .timeout = true, .calendar = { { 2026, 12, 21 }, 12, 0, 0 } },
+        { .seconds = 23, .timeout = true, .fail_clock_read = true },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    clock_fixture.trusted = true;
+    clock_fixture.value = (drink_datetime_t){ { 2026, 12, 21 }, 11, 0, 0 };
+
+    run_intake_timeline(first_drink, sizeof(first_drink) / sizeof(first_drink[0]));
+    assert(snapshots[1].today.goal_ml == 4000 && snapshots[1].today.count == 0);
+    assert(snapshots[3].record_status == DIAG_RECORD_WAITING && !snapshots[3].has_confirm_result);
+    assert(snapshots[6].confirm_result == DRINK_FSM_OK && snapshots[6].confirm_sequence == 2);
+    assert(snapshots[6].today.status == DRINK_INTAKE_TODAY_READY && snapshots[6].today.count == 1);
+    assert(snapshots[6].today.total_ml == 250 && snapshots[6].today.bar_percent == 6);
+    assert(snapshots[7].intake.amount_ml == 500 && snapshots[7].today.total_ml == 250);
+    assert(snapshots[7].drink.next_reminder_ms == snapshots[6].drink.next_reminder_ms);
+
+    flash.fault = ERASE_INTENT;
+    run_intake_timeline(interrupted_drink, sizeof(interrupted_drink) / sizeof(interrupted_drink[0]));
+    assert(snapshots[2].intake_load_result == DRINK_INTAKE_LOADED && snapshots[2].intake.amount_ml == 500);
+    assert(snapshots[3].intake_save_result == DRINK_INTAKE_WRITE_UNAVAILABLE && flash.intake_writes == 2);
+    assert(snapshots[4].record_status == DIAG_RECORD_WAITING && !snapshots[4].has_confirm_result);
+    assert(snapshots[6].record_status == DIAG_RECORD_RECOVERING && !snapshots[6].has_confirm_result);
+    assert(snapshots[6].today.status == DRINK_INTAKE_TODAY_UNAVAILABLE &&
+           flash.blobs[INTENT_INDEX].size == 40 && flash.intent_writes == 2);
+
+    /* Change the persisted setting independently while the simulated App is down.
+     * The real history append already reached NVS and replay must use its original amount.
+     */
+    flash.fault = WRITE_NONE;
+    drink_intake_store_t intake;
+    drink_intake_load(&intake);
+    drink_clock_reading_t reading = { true, clock_fixture.value };
+    assert(drink_intake_save(&intake, (drink_intake_settings_t){4000, 2000}, &reading, false) == DRINK_INTAKE_SAVED);
+
+    run_intake_timeline(replay_and_progress, sizeof(replay_and_progress) / sizeof(replay_and_progress[0]));
+    assert(snapshots[0].intake.amount_ml == 2000 && snapshots[0].record_status == DIAG_RECORD_RECOVERING);
+    assert(!snapshots[3].has_confirm_result && snapshots[3].drink.confirmed_count == 0);
+    assert(snapshots[3].today.count == 2 && snapshots[3].today.measured_count == 2);
+    assert(snapshots[3].today.total_ml == 750 && snapshots[3].today.bar_percent == 18);
+    assert(snapshots[9].today.count == 3 && snapshots[9].today.total_ml == 2750);
+    assert(snapshots[14].today.count == 4 && snapshots[14].today.total_ml == 4750);
+    assert(snapshots[14].today.goal_ml == 4000 && snapshots[14].today.bar_percent == 100);
+    assert(snapshots[15].confirm_result == DRINK_FSM_IGNORED && snapshots[15].today.total_ml == 4750);
+    assert(snapshots[17].today.status == DRINK_INTAKE_TODAY_DIAGNOSTIC && snapshots[17].drink.confirmed_count == 1);
+    assert(snapshots[18].intake_save_result == DRINK_INTAKE_TEST_MODE && flash.intake_writes == 3);
+    assert(snapshots[19].today.total_ml == 4750 && flash.intent_writes == 4);
+    assert(snapshots[20].today.count == 0 && snapshots[20].today.goal_ml == 4000);
+    assert(snapshots[21].today.count == 0 && snapshots[21].today.goal_ml == 0);
+    assert(snapshots[22].today.count == 4 && snapshots[22].today.total_ml == 4750);
+    assert(snapshots[23].today.status == DRINK_INTAKE_TODAY_UNDATED);
+    assert(snapshots[23].drink.next_reminder_ms == snapshots[14].drink.next_reminder_ms);
+
+    clock_fixture.fail_read = false;
+    run_intake_timeline(NULL, 0);
+    assert(snapshots[0].intake_load_result == DRINK_INTAKE_LOADED);
+    assert(snapshots[0].intake.goal_ml == 4000 && snapshots[0].intake.amount_ml == 2000);
+    assert(snapshots[0].drink.confirmed_count == 0 && snapshots[0].drink.next_reminder_ms == 3591000);
+    assert(flash.blobs[INTENT_INDEX].size == 0 && flash.intent_writes == 4);
+
+    drink_confirmation_t confirmation = {0};
+    drink_timer_store_t timer;
+    restart_confirmation(&confirmation, &timer);
+    settle_confirmation(&confirmation, &timer);
+    const uint16_t expected[] = {2000, 2000, 500, 250};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        drink_history_event_t detail;
+        assert(drink_history_detail(confirmation.history, reading.local.date, i, &detail) == DRINK_HISTORY_OK);
+        assert(detail.amount_ml == expected[i]);
+    }
+    drink_confirmation_reopen(&confirmation);
+}
+
 /** @brief Run the host persistence and App integration suites.
  * @return Zero after all assertions pass.
  */
@@ -584,6 +1229,17 @@ int main(void)
     snooze_timing();
     timer_checkpoints();
     clock_timing();
-    puts("drink_settings: storage and App snapshots passed");
+    for (write_kind_t fault = WRITE_INTENT; fault <= ERASE_INTENT; ++fault) {
+        fault_at_confirmation_write(fault, false);
+        fault_at_confirmation_write(fault, true);
+    }
+    confirmation_capacity_and_retry();
+    app_daily_confirmation();
+    app_first_clock_backfill();
+    app_replays_old_intent();
+    app_rejects_unwritten_confirmation();
+    intake_events();
+    app_combined_intake_and_recovery();
+    puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }

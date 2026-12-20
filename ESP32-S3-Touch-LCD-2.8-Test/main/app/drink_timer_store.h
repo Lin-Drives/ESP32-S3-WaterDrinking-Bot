@@ -32,9 +32,18 @@ bool drink_timer_load(drink_timer_store_t *store, uint8_t minutes, drink_fsm_che
  * @param[in,out] store Initialized checkpoint store, or zero-initialized if NVS is unavailable.
  * @param[in] minutes Active user interval in minutes.
  * @param[in] state Current FSM snapshot after processing time and events.
+ * @return True if the checkpoint is durable or already stored.
  * @note Call only with the normal minute interval active. Errors leave the timer running.
  */
-void drink_timer_save(drink_timer_store_t *store, uint8_t minutes, const drink_fsm_snapshot_t *state);
+bool drink_timer_save(drink_timer_store_t *store, uint8_t minutes, const drink_fsm_snapshot_t *state);
+
+/**
+ * @brief Commit the initial checkpoint of a confirmed next round.
+ * @param[in,out] store Initialized timer store.
+ * @param[in] minutes Active reminder interval in minutes.
+ * @return True once the checkpoint is durable.
+ */
+bool drink_timer_save_next(drink_timer_store_t *store, uint8_t minutes);
 
 #ifdef __cplusplus
 }

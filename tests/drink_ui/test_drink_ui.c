@@ -26,6 +26,8 @@ static drink_fsm_t fsm;
 static int64_t input_edge_us;
 static lvgl_probe_mark_t refresh_mark;
 static lvgl_probe_sample_t completed_refresh;
+static unsigned shown_waiting;
+static unsigned shown_committed;
 
 QueueHandle_t diag_events;
 QueueHandle_t diag_latest;
@@ -45,6 +47,8 @@ static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixe
     }
     if (lv_disp_flush_is_last(driver) &&
         (refresh_mark.page_us || refresh_mark.motion || refresh_mark.stress)) {
+        if (refresh_mark.confirm == LVGL_CONFIRM_WAITING) ++shown_waiting;
+        if (refresh_mark.confirm == LVGL_CONFIRM_COMMITTED) ++shown_committed;
         completed_refresh = (lvgl_probe_sample_t){.mark = refresh_mark, .complete_us = clock_ms * 1000};
         refresh_mark = (lvgl_probe_mark_t){0};
     }
@@ -221,7 +225,7 @@ static void frame(unsigned elapsed)
     assert(drink_fsm_advance(&fsm, clock_ms) == DRINK_FSM_OK);
     drink_fsm_snapshot(&fsm, &backend.drink);
     apply_snapshot(&backend, esp_timer_get_time());
-    drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending);
+    drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending || intake_pending);
     run_stress(clock_ms);
     show_page(input);
     update_backlight();
@@ -300,7 +304,11 @@ static void check_caption(const char *text, const lv_font_t *font, int max_width
         lv_font_glyph_dsc_t glyph;
         assert(lv_font_get_glyph_dsc(font, &glyph, unicode, 0) && !glyph.is_placeholder);
     }
-    if (max_width) assert(lv_txt_get_width(text, (uint32_t)strlen(text), font, 0, LV_TEXT_FLAG_NONE) <= max_width);
+    if (max_width != 0) {
+        int width = lv_txt_get_width(text, (uint32_t)strlen(text), font, 0, LV_TEXT_FLAG_NONE);
+        if (width > max_width) fprintf(stderr, "caption '%s' needs %d px, available %d px\n", text, width, max_width);
+        assert(width <= max_width);
+    }
 }
 
 /**
@@ -327,6 +335,187 @@ static void save_screen(const char *name)
 }
 
 /**
+ * @brief Exercise all intake draft and result states with the real LVGL pointer.
+ */
+static void test_intake_editor(void)
+{
+    unsigned before = sends;
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS);
+    tap(90, 296);
+    assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 0 && intake_draft.amount_ml == 0);
+    tap(92, 125);
+    tap(36, 235);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_preset[1][0], 0)), "100") == 0);
+    assert(intake_draft.amount_ml == 100);
+    tap(92, 235);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_preset[1][1], 0)), "150") == 0);
+    assert(intake_draft.amount_ml == 150);
+    tap(147, 235);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_preset[1][2], 0)), "250") == 0);
+    assert(intake_draft.goal_ml == 3000 && intake_draft.amount_ml == 250);
+    tap(201, 86);
+    tap(36, 193);
+    assert(intake_draft.goal_ml == 3100 && intake_draft.amount_ml == 225);
+    tap(60, 297);
+    assert(visible == DRINK_UI_SETTINGS && sends == before);
+
+    tap(90, 296);
+    assert(intake_draft.goal_ml == 0 && intake_draft.amount_ml == 0);
+    tap(147, 125);
+    tap(147, 234);
+    assert(intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 250);
+    check_caption(lv_label_get_text(intake_value[0]), &drink_font_zh, 108);
+    check_caption(lv_label_get_text(intake_value[1]), &drink_font_zh, 108);
+    save_screen("intake-draft");
+    queue_full = true;
+    tap(175, 297);
+    assert(!intake_pending && sends == before);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
+    queue_full = false;
+    tap(175, 297);
+    assert(command.kind == DIAG_EVENT_SAVE_INTAKE && intake_pending == command.sequence);
+    assert(command.intake.goal_ml == 4000 && command.intake.amount_ml == 250);
+    backend.intake_save_sequence = command.sequence + 1;
+    frame(35);
+    tap(60, 297);
+    assert(intake_pending && sends == before + 1 && visible == DRINK_UI_INTAKE);
+    backend.intake_save_sequence = command.sequence;
+    backend.intake_save_result = DRINK_INTAKE_WRITE_FAILED;
+    frame(35);
+    assert(!intake_pending && !latest.intake.goal_ml && intake_draft.goal_ml == 4000);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "保存失败，请重试") == 0);
+    save_screen("intake-failure");
+    tap(175, 297);
+    backend.intake = command.intake;
+    backend.intake_save_sequence = command.sequence;
+    backend.intake_save_result = DRINK_INTAKE_SAVED;
+    frame(35);
+    assert(!intake_pending && latest.intake.goal_ml == 4000 && latest.intake.amount_ml == 250);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "已保存") == 0);
+    tap(60, 297);
+
+    tap(90, 296);
+    assert(intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 250);
+    tap(203, 125);
+    assert(intake_draft.goal_ml == 0 && intake_draft.amount_ml == 250);
+    tap(147, 125);
+    tap(203, 234);
+    assert(intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 0);
+    tap(60, 297);
+    assert(visible == DRINK_UI_SETTINGS && sends == before + 2);
+    tap(35, 295);
+    assert(visible == DRINK_UI_CONTROLS);
+}
+
+/**
+ * @brief Verify snooze and durable confirmation preserve the draft until inactivity discards it.
+ */
+static void test_intake_preemption(void)
+{
+    tap(200, 28);
+    tap(90, 296);
+    assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 4000);
+    tap(92, 125);
+    tap(36, 235);
+    assert(intake_draft.goal_ml == 3000 && intake_draft.amount_ml == 100);
+    while (latest.drink.next_reminder_ms - clock_ms > 45000) {
+        frame(44000);
+        tap(92, 125);
+    }
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && flow.return_page == DRINK_UI_INTAKE);
+    tap(120, 282);
+    accept_drink_command();
+    at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
+    assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 3000 && intake_draft.amount_ml == 100);
+    assert(latest.intake.goal_ml == 4000 && latest.intake.amount_ml == 250);
+
+    while (latest.drink.next_reminder_ms - clock_ms > 45000) {
+        frame(44000);
+        tap(92, 125);
+    }
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && flow.return_page == DRINK_UI_INTAKE);
+    unsigned before = sends;
+    tap(120, 230);
+    assert(sends == before + 1 && command.kind == DIAG_EVENT_CONFIRM);
+    backend.record_status = DIAG_RECORD_RECOVERING;
+    frame(DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_REMINDER && confirmation_guard.pending);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "记录待恢复") == 0);
+    tap(120, 230);
+    assert(sends == before + 1);
+    backend.record_status = DIAG_RECORD_IDLE;
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED);
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 3000 && intake_draft.amount_ml == 100);
+    assert(latest.intake.goal_ml == 4000 && latest.intake.amount_ml == 250);
+
+    frame(60000);
+    assert(visible == DRINK_UI_HOME);
+    tap(120, 220);
+    tap(200, 28);
+    tap(90, 296);
+    assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 250);
+    tap(60, 297);
+    tap(35, 295);
+    assert(visible == DRINK_UI_CONTROLS);
+}
+
+/**
+ * @brief Check the mounted daily display for zero, unknown, mixed and over-goal totals.
+ */
+static void test_today_display(void)
+{
+    assert(visible == DRINK_UI_CONTROLS && backend.clock.valid);
+    assert(strcmp(lv_label_get_text(today_count), "今日记录不可用") == 0);
+    backend.record_status = DIAG_RECORD_WAITING;
+    frame(35);
+    assert(lv_label_get_text(today_count)[0] == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "正在保存") == 0);
+    backend.record_status = DIAG_RECORD_RECOVERING;
+    frame(35);
+    assert(lv_label_get_text(today_count)[0] == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "记录待恢复") == 0);
+    backend.record_status = DIAG_RECORD_IDLE;
+    backend.today = (drink_intake_today_t){ .status = DRINK_INTAKE_TODAY_READY, .goal_ml = 4000 };
+    frame(35);
+    assert(strcmp(lv_label_get_text(today_count), "今日 0 次") == 0);
+    assert(strcmp(lv_label_get_text(today_amount), "0 mL") == 0);
+    backend.today.count = 2;
+    frame(35);
+    assert(strcmp(lv_label_get_text(today_amount), "水量未知") == 0);
+    assert(lv_obj_has_flag(today_bar, LV_OBJ_FLAG_HIDDEN));
+    save_screen("controls-unknown");
+    backend.today = (drink_intake_today_t){
+        .status = DRINK_INTAKE_TODAY_READY, .count = 4, .measured_count = 3,
+        .total_ml = 4250, .goal_ml = 4000, .bar_percent = 100,
+    };
+    frame(35);
+    assert(strcmp(lv_label_get_text(today_count), "今日 4 次") == 0);
+    assert(strcmp(lv_label_get_text(today_amount), "已知约 4250 mL") == 0);
+    assert(strcmp(lv_label_get_text(today_goal), "目标 4000 mL · 已达标") == 0);
+    assert(!lv_obj_has_flag(today_bar, LV_OBJ_FLAG_HIDDEN) && lv_bar_get_value(today_bar) == 100);
+    save_screen("controls-over-goal");
+
+    backend.today.count = UINT32_MAX;
+    backend.today.measured_count = UINT32_MAX - 1;
+    backend.today.total_ml = (uint64_t)UINT16_MAX * (UINT32_MAX - 1);
+    backend.today.goal_ml = 10000;
+    frame(35);
+    check_caption(lv_label_get_text(today_count), &drink_font_zh, 232);
+    check_caption(lv_label_get_text(today_amount), &drink_font_zh, 232);
+    check_caption(lv_label_get_text(today_goal), &drink_font_zh, 232);
+    backend.today.goal_ml = 0;
+    frame(35);
+    assert(lv_label_get_text(today_goal)[0] == 0 && lv_obj_has_flag(today_bar, LV_OBJ_FLAG_HIDDEN));
+    backend.today = (drink_intake_today_t){0};
+    frame(35);
+}
+
+/**
  * @brief Test gesture gating, feedback, settings, reminder preemption, and repeat timing.
  * @return Zero when all assertions pass.
  */
@@ -342,9 +531,7 @@ int main(void)
     LVGL_Init();
     create_home();
     create_settings();
-    create_clock();
     create_alerts();
-    create_diagnostics();
     backend.settings = (drink_settings_t){60, DRINK_STYLE_GENTLE};
     backend.app_stack_free = 1000;
     assert(drink_fsm_init(&fsm, 0, 600000) == DRINK_FSM_OK);
@@ -365,6 +552,7 @@ int main(void)
     contact(120, 280, LV_INDEV_STATE_RELEASED);
     assert(sends == 0);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "待校时") == 0);
+    assert(strcmp(lv_label_get_text(today_count), "今日待校时") == 0);
     save_screen("controls");
 
     /* A long press on an active button and an unsuccessful enqueue must never record. */
@@ -379,12 +567,20 @@ int main(void)
     queue_full = false;
     tap(120, 280);
     assert(sends == 1 && command.round == 1);
+    assert(shown_waiting == 1 && shown_committed == 0);
+    backend.record_status = DIAG_RECORD_RECOVERING;
+    frame(35);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "记录待恢复") == 0);
+    frame(DRINK_UI_CONFIRM_MS);
+    assert(latest.drink.confirmed_count == 0 && visible == DRINK_UI_CONTROLS && confirmation_guard.pending);
     tap(120, 280);
     assert(sends == 1);
+    backend.record_status = DIAG_RECORD_IDLE;
     accept_drink_command();
     assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == 1);
+    assert(shown_committed == 1);
     assert(flow.feedback_fill < 100 || screens[visible].pose.fullness == 100);
-    at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
     assert(visible == DRINK_UI_HOME);
 
     tap(200, 28);
@@ -448,6 +644,8 @@ int main(void)
     assert(visible == DRINK_UI_CONTROLS);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "12/20 09:35") == 0);
     save_screen("controls-with-date");
+    test_intake_editor();
+    test_today_display();
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS);
     tap(120, 105);
@@ -539,11 +737,11 @@ int main(void)
     assert(visible == DRINK_UI_CONFIRMED && flow.feedback_fill == 45);
     assert(screens[visible].pose.fullness >= 45 && screens[visible].pose.fullness < 61);
     assert(screens[visible].pose.face == GUDU_SMILE && screens[visible].pose.lift == 0);
-    at(latest.drink.last_confirm_ms + 650);
+    at(flow.feedback_start_ms + 650);
     assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift == 19);
     assert(screens[visible].pose.face == GUDU_HAPPY);
     save_screen("confirmed");
-    at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 60 && latest.settings.interval_minutes == 50);
 
     tap(196, 294);
@@ -610,10 +808,13 @@ int main(void)
         tap(120, 228);
         tap(120, 228);
         assert(sends == before_confirm + 1);
-        at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
+        at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
         assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
     }
     unsigned before = sends;
+    tap(90, 296);
+    assert(visible == DRINK_UI_SETTINGS && sends == before);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "测试中不可保存") == 0);
     tap(195, 17);
     assert(visible == DRINK_UI_SETTINGS && sends == before);
     assert(strcmp(lv_label_get_text(screens[visible].status), "测试中不可校时") == 0);
@@ -629,6 +830,11 @@ int main(void)
     assert(visible == DRINK_UI_DIAGNOSTIC && !mode_pending);
     assert(latest.settings.interval_minutes == 50 && latest.drink.interval_ms == 600000);
 
+    tap(180, 290);
+    tap(35, 295);
+    assert(visible == DRINK_UI_CONTROLS);
+    test_intake_preemption();
+
     for (unsigned style = 0; style < DRINK_STYLE_COUNT; ++style) {
         for (unsigned tier = 0; tier < 4; ++tier) check_caption(reminder_text[style][tier], &drink_font_zh, 224);
         check_caption(reminder_text[style][0], &drink_font_zh, 166);
@@ -642,6 +848,10 @@ int main(void)
     check_caption("开启后，在 Mac 发送时间", &drink_font_zh, 230);
     check_caption("请核对并确认 · 60 秒", &drink_font_zh, 230);
     check_caption("测试中不可校时", &drink_font_zh, 240);
+    check_caption("待核对 16 次", &drink_font_zh, 240);
+    for (unsigned status = DIAG_RECORD_WAITING; status <= DIAG_RECORD_UNAVAILABLE; ++status) {
+        check_caption(record_text[status], &drink_font_zh, 240);
+    }
     lv_mem_monitor_t pool;
     lv_mem_monitor(&pool);
     assert(pool.max_used <= 36 * 1024);

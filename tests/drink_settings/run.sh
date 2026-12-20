@@ -12,6 +12,7 @@ done
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -g \
   -I "$app" -I "$tests" -I "$tmp" \
   "$app/drink_settings.c" "$app/drink_timer_store.c" "$app/drink_fsm.c" "$app/diag_comm.c" \
-  "$app/drink_clock.c" \
+  "$app/drink_clock.c" "$app/drink_intake.c" \
+  "$app/drink_confirmation.c" "$app/drink_history.c" "$app/drink_history_nvs.c" "$app/drink_record_date.c" \
   "$tests/test_drink_settings.c" -o "$tmp/test"
 "$tmp/test"

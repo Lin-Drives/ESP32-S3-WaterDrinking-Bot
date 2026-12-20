@@ -18,6 +18,7 @@ typedef enum {
     DRINK_UI_SETTINGS,
     DRINK_UI_CLOCK,
     DRINK_UI_DIAGNOSTIC,
+    DRINK_UI_INTAKE,
     DRINK_UI_REMINDER,
     DRINK_UI_CONFIRMED,
     DRINK_UI_SNOOZED,
@@ -28,6 +29,7 @@ typedef struct {
     drink_ui_page_t page;
     drink_ui_page_t return_page;
     int64_t activity_ms;
+    int64_t feedback_start_ms;
     unsigned feedback_fill;
     unsigned snoozed_fill;
 } drink_ui_flow_t;

@@ -13,7 +13,55 @@ extern "C" {
 typedef int esp_err_t;
 typedef uint32_t nvs_handle_t;
 typedef enum { NVS_READONLY, NVS_READWRITE } nvs_open_mode_t;
-enum { ESP_OK, ESP_FAIL, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_NVS_TYPE_MISMATCH };
+enum {
+    ESP_OK, ESP_FAIL, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_NVS_TYPE_MISMATCH, ESP_ERR_NVS_NOT_ENOUGH_SPACE,
+    ESP_ERR_NVS_NO_FREE_PAGES, ESP_ERR_NVS_INVALID_LENGTH, ESP_ERR_NO_MEM,
+};
+
+typedef struct {
+    size_t available_entries;
+} nvs_stats_t;
+
+/** @brief Report the fixture's free-entry budget.
+ * @param[in] partition Partition under test.
+ * @param[out] stats Available entries.
+ * @return Test SDK status.
+ */
+esp_err_t nvs_get_stats(const char *partition, nvs_stats_t *stats);
+
+/** @brief Open a namespace through a partition-specific handle.
+ * @param[in] partition Partition under test.
+ * @param[in] name Namespace.
+ * @param[in] mode Read-only or read/write access.
+ * @param[out] handle Open handle.
+ * @return Lookup result.
+ */
+esp_err_t nvs_open_from_partition(const char *partition, const char *name, nvs_open_mode_t mode, nvs_handle_t *handle);
+
+/** @brief Read a persisted blob.
+ * @param[in] handle Open handle.
+ * @param[in] key Blob key.
+ * @param[out] value Blob bytes.
+ * @param[in,out] size Capacity and resulting byte count.
+ * @return Lookup or size result.
+ */
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t *size);
+
+/** @brief Stage a blob replacement.
+ * @param[in] handle Open write handle.
+ * @param[in] key Blob key.
+ * @param[in] value Source bytes.
+ * @param[in] size Byte count.
+ * @return Test SDK status.
+ */
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t size);
+
+/** @brief Stage deletion of a blob.
+ * @param[in] handle Open write handle.
+ * @param[in] key Blob key.
+ * @return Test SDK status or absent key.
+ */
+esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key);
 
 /** @brief Return the fixture's configured NVS initialization result.
  * @return Injected SDK status.

@@ -10,12 +10,20 @@
 extern "C" {
 #endif
 
+typedef enum {
+    LVGL_CONFIRM_NONE,
+    LVGL_CONFIRM_WAITING,
+    LVGL_CONFIRM_COMMITTED,
+} lvgl_confirm_mark_t;
+
 typedef struct {
     int64_t input_us;
     int64_t page_us;
     int64_t motion_start_ms;
     unsigned page;
     unsigned motion;
+    lvgl_confirm_mark_t confirm;
+    uint32_t sequence;
     bool stress;
 } lvgl_probe_mark_t;
 

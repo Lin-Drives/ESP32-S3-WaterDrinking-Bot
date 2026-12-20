@@ -56,18 +56,16 @@ bool drink_timer_load(drink_timer_store_t *store, uint8_t minutes, drink_fsm_che
  * @brief Encode and commit one changed checkpoint record.
  * @param[in,out] store Store state for skipping identical records and retaining write status.
  * @param[in] minutes Active user interval in minutes.
- * @param[in] state Current snapshot with the normal interval active.
+ * @param[in] phase Saved timer phase.
+ * @param[in] remaining_ms Saved duration in milliseconds.
+ * @return True if this record is durable.
  */
-void drink_timer_save(drink_timer_store_t *store, uint8_t minutes, const drink_fsm_snapshot_t *state)
+static bool save(drink_timer_store_t *store, uint8_t minutes, drink_fsm_phase_t phase, int64_t remaining_ms)
 {
-    if (!store->writable || state->interval_ms != minutes * INT64_C(60000)) return;
-
-    /* A pending reminder is restored immediately, with a fresh bright period. */
-    int64_t remaining_ms = state->phase == DRINK_FSM_REMINDING ? 0 : state->next_reminder_ms - state->now_ms;
-    if (remaining_ms < 0 || remaining_ms > UINT32_MAX) return;
+    if (!store->writable || remaining_ms < 0 || remaining_ms > UINT32_MAX) return false;
     uint64_t record = (uint64_t)TIMER_MAGIC << 56 | (uint64_t)TIMER_VERSION << 48 |
-                      (uint64_t)minutes << 40 | (uint64_t)state->phase << 32 | (uint32_t)remaining_ms;
-    if (record == store->last_saved) return;
+                      (uint64_t)minutes << 40 | (uint64_t)phase << 32 | (uint32_t)remaining_ms;
+    if (record == store->last_saved) return true;
 
     nvs_handle_t handle;
     esp_err_t err = nvs_open(TIMER_NAMESPACE, NVS_READWRITE, &handle);
@@ -77,9 +75,37 @@ void drink_timer_save(drink_timer_store_t *store, uint8_t minutes, const drink_f
         nvs_close(handle);
     }
     if (err != ESP_OK) {
+        store->last_saved = 0;
         ESP_LOGW(TAG, "checkpoint save failed: %s", esp_err_to_name(err));
-        return;
+        return false;
     }
     store->last_saved = record;
-    ESP_LOGI(TAG, "saved phase=%d remaining_ms=%lld", state->phase, (long long)remaining_ms);
+    ESP_LOGI(TAG, "saved phase=%d remaining_ms=%lld", phase, (long long)remaining_ms);
+    return true;
+}
+
+/**
+ * @brief Save or reuse the timer checkpoint of the current daily round.
+ * @param[in,out] store Initialized timer store.
+ * @param[in] minutes Active reminder interval in minutes.
+ * @param[in] state Current daily FSM snapshot.
+ * @return True if this checkpoint is durable.
+ */
+bool drink_timer_save(drink_timer_store_t *store, uint8_t minutes, const drink_fsm_snapshot_t *state)
+{
+    if (state->interval_ms != minutes * INT64_C(60000)) return false;
+    /* A pending reminder is restored immediately, with a fresh bright period. */
+    int64_t remaining_ms = state->phase == DRINK_FSM_REMINDING ? 0 : state->next_reminder_ms - state->now_ms;
+    return save(store, minutes, state->phase, remaining_ms);
+}
+
+/**
+ * @brief Save the same initial next-round checkpoint during confirmation and replay.
+ * @param[in,out] store Initialized timer store.
+ * @param[in] minutes Active reminder interval in minutes.
+ * @return True if this checkpoint is durable.
+ */
+bool drink_timer_save_next(drink_timer_store_t *store, uint8_t minutes)
+{
+    return save(store, minutes, DRINK_FSM_COUNTING, minutes * INT64_C(60000));
 }

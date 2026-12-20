@@ -66,8 +66,10 @@ typedef struct {
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "history requires little-endian fields");
 _Static_assert(sizeof(entry_t) == 32 && offsetof(entry_t, reserved) == 28, "invalid entry layout");
 _Static_assert(sizeof(day_t) == 408 && offsetof(day_t, details) == 24, "invalid day layout");
-_Static_assert(sizeof(snapshot_t) == 3400 && offsetof(snapshot_t, days) == 32, "invalid snapshot layout");
-_Static_assert(sizeof(change_t) == 56 && offsetof(change_t, kind) == 50, "invalid journal layout");
+_Static_assert(sizeof(snapshot_t) == DRINK_HISTORY_SNAPSHOT_BYTES && offsetof(snapshot_t, days) == 32,
+               "invalid snapshot layout");
+_Static_assert(sizeof(change_t) == DRINK_HISTORY_DELTA_BYTES && offsetof(change_t, kind) == 50,
+               "invalid journal layout");
 
 struct drink_history {
     drink_history_backend_t backend;
@@ -539,6 +541,25 @@ drink_history_result_t drink_history_begin_boot(drink_history_t *history, uint64
 }
 
 /**
+ * @brief Resume the existing boot identity during an in-process storage retry.
+ * @param[in,out] history Recovered state.
+ * @param[in] boot Identity the caller allocated during this same boot.
+ * @return Success or an explicit state error.
+ */
+drink_history_result_t drink_history_resume_boot(drink_history_t *history, uint64_t boot)
+{
+    drink_history_result_t result = usable(history);
+    if (result != DRINK_HISTORY_OK) return result;
+    if (boot == 0 || boot != history->state.boot) return DRINK_HISTORY_STALE;
+    if (history->witness != history->state.revision) {
+        result = seal(history);
+        if (result != DRINK_HISTORY_OK) return result;
+    }
+    history->active_boot = true;
+    return DRINK_HISTORY_OK;
+}
+
+/**
  * @brief Read the next available event identity for this boot.
  * @param[in] history Open state with an allocated boot identity.
  * @param[out] id Boot plus next event sequence.
@@ -552,6 +573,51 @@ drink_history_result_t drink_history_next_id(const drink_history_t *history, dri
     if (history->state.sequence == UINT32_MAX) return DRINK_HISTORY_FULL;
     *id = (drink_history_id_t){ history->state.boot, history->state.sequence + 1 };
     return DRINK_HISTORY_OK;
+}
+
+/**
+ * @brief Decide whether appending needs an explicit forward retention change.
+ * @param[in] history Open state with the confirmation's original boot watermark.
+ * @param[in] event Confirmation with its original time attribution.
+ * @param[out] rotate True if forward reclamation would make space.
+ * @return Success or the reason the confirmation cannot be recorded.
+ */
+drink_history_result_t drink_history_plan_append(const drink_history_t *history,
+                                                  const drink_history_event_t *event, bool *rotate)
+{
+    drink_history_result_t result = usable(history);
+    if (result != DRINK_HISTORY_OK) return result;
+    if (event == NULL || rotate == NULL || event->id.boot == 0 || event->id.sequence == 0 ||
+        event->when.boot_id != event->id.boot || event->when.monotonic_ms < 0) return DRINK_HISTORY_INVALID;
+    const snapshot_t *state = &history->state;
+    *rotate = false;
+    if (event->id.boot != state->boot) return DRINK_HISTORY_STALE;
+    if (event->id.sequence <= state->sequence) return DRINK_HISTORY_OK;
+    if (event->id.sequence - 1 != state->sequence) return DRINK_HISTORY_INVALID;
+    if (event->when.status == DRINK_RECORD_DATE_PENDING) {
+        return state->pending_count < DRINK_HISTORY_MAX_PENDING ? DRINK_HISTORY_OK : DRINK_HISTORY_FULL;
+    }
+    if (event->when.status != DRINK_RECORD_DATE_OBSERVED) return DRINK_HISTORY_INVALID;
+    drink_clock_reading_t reading = { .valid = true, .local = event->when.local };
+    drink_local_date_t recent[DRINK_RECORD_RECENT_DAYS];
+    size_t count = drink_record_recent_dates(&reading, recent);
+    if (count == 0) return DRINK_HISTORY_INVALID;
+    uint16_t date = pack_date(recent[0]);
+    if (date < state->cutoff) return DRINK_HISTORY_EXPIRED;
+    uint16_t cutoff = pack_date(recent[count - 1]);
+    bool free_bucket = false;
+    bool older_bucket = false;
+    bool later_bucket = false;
+    for (size_t i = 0; i < DRINK_RECORD_RECENT_DAYS; ++i) {
+        const day_t *day = &state->days[i];
+        if (day->date == date) return day->count < UINT32_MAX ? DRINK_HISTORY_OK : DRINK_HISTORY_FULL;
+        free_bucket |= day->date == 0;
+        older_bucket |= day->date != 0 && day->date < cutoff;
+        later_bucket |= day->date > date;
+    }
+    if (free_bucket) return DRINK_HISTORY_OK;
+    *rotate = older_bucket && !later_bucket;
+    return *rotate ? DRINK_HISTORY_OK : DRINK_HISTORY_FULL;
 }
 
 /**

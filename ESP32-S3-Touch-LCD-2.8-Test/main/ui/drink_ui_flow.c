@@ -83,6 +83,7 @@ void drink_ui_sync(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *previous,
         }
         flow->feedback_fill = drink_ui_fill(flow, previous);
         flow->snoozed_fill = FIRST_REMINDER_FILL;
+        flow->feedback_start_ms = now_ms;
         drink_ui_open(flow, DRINK_UI_CONFIRMED, now_ms);
     } else if (current->phase == DRINK_FSM_SNOOZED && current->snooze_sequence != previous->snooze_sequence) {
         flow->snoozed_fill = drink_ui_fill(flow, previous);
@@ -106,13 +107,14 @@ void drink_ui_tick(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *drink, int
         if (idle >= 15000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_SETTINGS:
+    case DRINK_UI_INTAKE:
         if (!saving && idle >= 60000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_CLOCK:
         if (idle >= DRINK_CLOCK_WINDOW_MS + 30000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_CONFIRMED:
-        if (now_ms - drink->last_confirm_ms >= DRINK_UI_CONFIRM_MS)
+        if (now_ms - flow->feedback_start_ms >= DRINK_UI_CONFIRM_MS)
             drink_ui_open(flow, flow->return_page, now_ms);
         break;
     case DRINK_UI_SNOOZED:

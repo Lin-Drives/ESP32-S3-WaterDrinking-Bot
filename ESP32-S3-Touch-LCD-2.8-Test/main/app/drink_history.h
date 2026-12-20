@@ -13,6 +13,8 @@ extern "C" {
 #define DRINK_HISTORY_MAX_PENDING 16
 #define DRINK_HISTORY_DELTA_SLOTS 16
 #define DRINK_HISTORY_WITNESS_KEY (DRINK_HISTORY_DELTA_SLOTS + 1)
+#define DRINK_HISTORY_SNAPSHOT_BYTES 3400U
+#define DRINK_HISTORY_DELTA_BYTES 56U
 
 typedef struct drink_history drink_history_t;
 
@@ -96,6 +98,14 @@ drink_history_result_t drink_history_watermark(const drink_history_t *history, d
 drink_history_result_t drink_history_begin_boot(drink_history_t *history, uint64_t *boot);
 
 /**
+ * @brief Reattach to the same monotonic epoch after reopening storage in this boot.
+ * @param[in,out] history Newly opened history.
+ * @param[in] boot Previously allocated boot identity retained in RAM.
+ * @return Success or a stale or unavailable state.
+ */
+drink_history_result_t drink_history_resume_boot(drink_history_t *history, uint64_t boot);
+
+/**
  * @brief Get the ID of the next accepted event.
  * @param[in] history State with a committed boot generation.
  * @param[out] id Next event identifier.
@@ -103,6 +113,17 @@ drink_history_result_t drink_history_begin_boot(drink_history_t *history, uint64
  * @note Keep one outstanding event. Keep and retry that ID before requesting another.
  */
 drink_history_result_t drink_history_next_id(const drink_history_t *history, drink_history_id_t *id);
+
+/**
+ * @brief Check whether an original confirmation fits and can authorize retention.
+ * @param[in] history Recovered history.
+ * @param[in] event Valid original confirmation for this epoch.
+ * @param[out] rotate Whether this confirmation needs to reclaim dates outside its seven-day window.
+ * @return Success (including an already applied ID), or a logical rejection.
+ * @note Only a new date later than every occupied date can authorize reclamation.
+ */
+drink_history_result_t drink_history_plan_append(const drink_history_t *history,
+                                                  const drink_history_event_t *event, bool *rotate);
 
 /**
  * @brief Append an accepted daily confirmation or classify a repeat by ID.

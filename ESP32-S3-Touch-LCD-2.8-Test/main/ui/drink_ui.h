@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define DRINK_UI_STACK_BYTES 5120U
-#define DRINK_APP_STACK_BYTES 4096U
+#define DRINK_APP_STACK_BYTES 5632U
 
 /**
  * @brief Initialize LVGL and run the sole UI task for display, touch, and backlight.
