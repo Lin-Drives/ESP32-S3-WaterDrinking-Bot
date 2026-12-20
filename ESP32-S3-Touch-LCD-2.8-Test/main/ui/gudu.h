@@ -1,5 +1,5 @@
 /** @file
- * @brief LVGL geometry placeholder for Gudu, receiving pose data from the UI.
+ * @brief LVGL character renderer receiving pose data from the UI.
  */
 #pragma once
 

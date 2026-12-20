@@ -799,7 +799,7 @@ static bool animate(int64_t now_ms)
         else if (elapsed >= 970 && elapsed <= 1450) stage = MOTION_SMALL_JUMP;
         pose = (gudu_pose_t){
             .fullness = (int)flow.feedback_fill + (100 - (int)flow.feedback_fill) * rise / 350,
-            .face = GUDU_HAPPY,
+            .face = elapsed >= 350 && elapsed < 1450 ? GUDU_HAPPY : GUDU_SMILE,
             .lift = motion(elapsed, 350, 650, 950, 19) + motion(elapsed, 970, 1200, 1450, 9),
         };
     } else if (visible == DRINK_UI_SNOOZED) {
@@ -807,7 +807,7 @@ static bool animate(int64_t now_ms)
         stage = MOTION_NOD;
         pose = (gudu_pose_t){
             .fullness = (int)flow.feedback_fill,
-            .face = GUDU_NOD,
+            .face = elapsed >= 115 && elapsed < 545 ? GUDU_NOD : GUDU_SMILE,
             .nod = motion(elapsed, 0, 320, DRINK_UI_NOD_MS, 12),
         };
     }

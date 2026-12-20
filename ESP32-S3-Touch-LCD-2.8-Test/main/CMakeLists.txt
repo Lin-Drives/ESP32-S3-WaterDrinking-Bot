@@ -29,3 +29,7 @@ idf_component_register(
         "PWR_Key"
     PRIV_REQUIRES nvs_flash
 )
+
+if(CONFIG_GUDU_SPRITES)
+    target_sources(${COMPONENT_LIB} PRIVATE "ui/gudu_assets.c")
+endif()

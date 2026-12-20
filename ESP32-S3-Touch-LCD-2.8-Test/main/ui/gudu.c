@@ -1,7 +1,15 @@
 /** @file
- * @brief Lightweight water-drop illustration using flat LVGL primitives.
+ * @brief Draw Gudu from Flash sprites with a geometric fallback.
  */
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+
 #include "gudu.h"
+
+#if CONFIG_GUDU_SPRITES
+#include "gudu_assets.h"
+#endif
 
 #define GUDU_UNITS 144
 
@@ -65,7 +73,7 @@ static void tip(const canvas_t *canvas, int top, int height, int lean)
  * @brief Draw the character with a fixed ground shadow and independently posed features.
  * @param[in] event LVGL draw event with the caller-owned pose as user data.
  */
-static void draw_actor(lv_event_t *event)
+static void draw_geometry(lv_event_t *event)
 {
     const gudu_pose_t *pose = lv_event_get_user_data(event);
     canvas_t canvas = { .draw = lv_event_get_draw_ctx(event) };
@@ -109,6 +117,149 @@ static void draw_actor(lv_event_t *event)
     }
 }
 
+#if CONFIG_GUDU_SPRITES
+typedef struct {
+    const gudu_art_tier_t *tier;
+    int lift;
+    int body_y;
+    int face_y;
+    bool tucked;
+} sprite_pose_t;
+
+/**
+ * @brief Select an offline-rendered asset pack based on the actor width.
+ * @param[in] side Square actor side in pixels.
+ * @return Matching pack, or NULL when this size uses the geometric renderer.
+ */
+static const gudu_art_t *art_for_size(int side)
+{
+    switch (side) {
+    case 144: return &gudu_art_144;
+    case 112: return &gudu_art_112;
+    case 47: return &gudu_art_47;
+    default: return NULL;
+    }
+}
+
+/**
+ * @brief Resolve the sprite tier and visible pixel offsets for a logical pose.
+ * @param[in] art Asset pack sorted by ascending fullness threshold.
+ * @param[in] pose Logical motion and expression in reference units.
+ * @param[in] side Square actor side in pixels.
+ * @return Pixel offsets and the artwork tier for the current pose.
+ */
+static sprite_pose_t resolve_sprite_pose(const gudu_art_t *art, const gudu_pose_t *pose, int side)
+{
+    const gudu_art_tier_t *tier = &art->tiers[art->tier_count - 1];
+    while (tier > art->tiers && pose->fullness < tier->minimum_fill) --tier;
+    return (sprite_pose_t){
+        .tier = tier,
+        .lift = pose->lift * side / GUDU_UNITS,
+        .body_y = (-pose->lift - pose->breath + pose->nod / 2) * side / GUDU_UNITS,
+        .face_y = (-pose->lift - pose->breath + pose->nod) * side / GUDU_UNITS,
+        .tucked = pose->nod >= 6 && tier->hand_tucked[0] != NULL,
+    };
+}
+
+/**
+ * @brief Blend one trimmed sprite into the current LVGL refresh area.
+ * @param[in] canvas Current draw context and actor coordinates.
+ * @param[in] style Default image draw descriptor for this refresh.
+ * @param[in] sprite Flash image and offset relative to its attachment point.
+ * @param[in] anchor Attachment point in actor-local pixels.
+ * @param[in] dx Horizontal motion offset in pixels.
+ * @param[in] dy Vertical motion offset in pixels.
+ */
+static void draw_sprite(const canvas_t *canvas, const lv_draw_img_dsc_t *style,
+                        const gudu_sprite_t *sprite, gudu_point_t anchor, int dx, int dy)
+{
+    if (sprite == NULL) return;
+    int x = canvas->area.x1 + anchor.x + sprite->x + dx;
+    int y = canvas->area.y1 + anchor.y + sprite->y + dy;
+    lv_area_t area = {x, y, x + sprite->image.header.w - 1, y + sprite->image.header.h - 1};
+    lv_area_t clipped;
+    if (_lv_area_intersect(&clipped, canvas->draw->clip_area, &area)) {
+        lv_draw_img(canvas->draw, style, &area, &sprite->image);
+    }
+}
+
+/**
+ * @brief Draw the fixed shadow and separately posed character layers.
+ * @param[in] canvas Current draw context and actor coordinates.
+ * @param[in] art Offline-sampled artwork for this actor size.
+ * @param[in] pose Caller-owned logical pose.
+ */
+static void draw_art(const canvas_t *canvas, const gudu_art_t *art, const gudu_pose_t *pose)
+{
+    sprite_pose_t frame = resolve_sprite_pose(art, pose, canvas->side);
+    const gudu_art_tier_t *tier = frame.tier;
+    lv_draw_img_dsc_t image;
+    lv_draw_img_dsc_init(&image);
+    bool happy = pose->face == GUDU_HAPPY && tier->mouth_happy != NULL;
+    bool concerned = pose->face == GUDU_CONCERNED && tier->mouth_concern != NULL;
+
+    if (art != &gudu_art_47) {
+        lv_draw_rect_dsc_t shadow;
+        lv_draw_rect_dsc_init(&shadow);
+        shadow.bg_color = lv_color_hex(0xBEDCE7);
+        shadow.radius = LV_RADIUS_CIRCLE;
+        lv_area_t area = art->shadow;
+        area.x1 += frame.lift / 4;
+        area.x2 -= frame.lift / 4;
+        lv_area_move(&area, canvas->area.x1, canvas->area.y1);
+        lv_draw_rect(canvas->draw, &shadow, &area);
+    }
+
+    int raise = happy ? 6 * canvas->side / GUDU_UNITS : 0;
+    for (int i = 0; i < 2; ++i) {
+        draw_sprite(canvas, &image, tier->foot[i], tier->foot_at[i], 0, -frame.lift);
+        if (!frame.tucked)
+            draw_sprite(canvas, &image, tier->hand[i], tier->hand_at[i], 0, frame.body_y - raise);
+    }
+    draw_sprite(canvas, &image, tier->body, art->ground, 0, frame.body_y);
+
+    for (int i = 0; i < 2; ++i) {
+        bool closed = pose->blink || pose->face == GUDU_NOD || (i == 1 && pose->face == GUDU_WINK);
+        int tilt = i == 1 && pose->face == GUDU_TILT ? (3 * canvas->side + 72) / GUDU_UNITS : 0;
+        const gudu_sprite_t *eye = happy ? tier->eye_happy[i] :
+                                   closed ? tier->eye_closed[i] : tier->eye_open[i];
+        draw_sprite(canvas, &image, eye, tier->eye_at[i], 0, frame.face_y + tilt + (closed && !happy));
+        draw_sprite(canvas, &image, tier->cheek, tier->cheek_at[i], 0, frame.face_y + tilt);
+        if (concerned) draw_sprite(canvas, &image, tier->brow[i], tier->brow_at[i], 0, frame.face_y);
+    }
+    const gudu_sprite_t *mouth = happy ? tier->mouth_happy : concerned ? tier->mouth_concern : tier->mouth_smile;
+    draw_sprite(canvas, &image, mouth, tier->mouth_at, 0, frame.face_y);
+
+    if (frame.tucked) {
+        for (int i = 0; i < 2; ++i) {
+            int inward = (i == 0 ? 18 : -18) * canvas->side / GUDU_UNITS;
+            int dy = LV_MIN(frame.body_y + 7 * canvas->side / GUDU_UNITS,
+                            tier->foot_at[i].y - tier->hand_at[i].y - 11 * canvas->side / GUDU_UNITS);
+            draw_sprite(canvas, &image, tier->hand_tucked[i], tier->hand_at[i], inward, dy);
+        }
+    }
+}
+#endif
+
+/**
+ * @brief Draw the actor with built-in artwork or the geometric fallback.
+ * @param[in] event LVGL draw event with the caller-owned pose as user data.
+ */
+static void draw_actor(lv_event_t *event)
+{
+#if CONFIG_GUDU_SPRITES
+    canvas_t canvas = { .draw = lv_event_get_draw_ctx(event) };
+    lv_obj_get_coords(lv_event_get_target(event), &canvas.area);
+    canvas.side = lv_area_get_width(&canvas.area);
+    const gudu_art_t *art = art_for_size(canvas.side);
+    if (art != NULL) {
+        draw_art(&canvas, art, lv_event_get_user_data(event));
+        return;
+    }
+#endif
+    draw_geometry(event);
+}
+
 /**
  * @brief Create a square character drawing area with no input behavior.
  * @param[in] parent Screen holding the drawing area.
@@ -143,6 +294,18 @@ bool gudu_update(lv_obj_t *actor, gudu_pose_t *previous, gudu_pose_t pose)
     bool blink_visible = pose.face != GUDU_NOD && pose.face != GUDU_HAPPY;
     bool changed = old_height != new_height || previous->lift != pose.lift ||
                    previous->face != pose.face || (blink_visible && previous->blink != pose.blink);
+#if CONFIG_GUDU_SPRITES
+    int side = lv_obj_get_width(actor);
+    const gudu_art_t *art = art_for_size(side);
+    if (art != NULL) {
+        sprite_pose_t before = resolve_sprite_pose(art, previous, side);
+        sprite_pose_t after = resolve_sprite_pose(art, &pose, side);
+        changed = before.tier != after.tier || before.lift != after.lift ||
+                  before.body_y != after.body_y || before.face_y != after.face_y ||
+                  before.tucked != after.tucked || previous->face != pose.face ||
+                  (blink_visible && previous->blink != pose.blink);
+    }
+#endif
     *previous = pose;
     if (changed) lv_obj_invalidate(actor);
     return changed;

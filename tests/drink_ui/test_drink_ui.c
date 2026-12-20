@@ -349,6 +349,12 @@ int main(void)
     assert(drink_fsm_init(&fsm, 0, 600000) == DRINK_FSM_OK);
     frame(40);
     assert(visible == DRINK_UI_HOME);
+#if CONFIG_GUDU_SPRITES
+    assert(panel[188][120].full != lv_color_hex(COLOR_BG).full);
+    lv_color32_t body_pixel = {.full = lv_color_to32(panel[188][120])};
+    assert(body_pixel.ch.red < body_pixel.ch.green && body_pixel.ch.green < body_pixel.ch.blue);
+    assert(panel[135][65].full == lv_color_hex(COLOR_BG).full);
+#endif
     save_screen("home");
 
     /* First touch over the future confirmation button must never record a drink. */
@@ -429,9 +435,14 @@ int main(void)
     contact(120, 294, LV_INDEV_STATE_PRESSED);
     at(latest.drink.next_reminder_ms);
     assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(screens[visible].pose.fullness == 65);
     assert(strcmp(lv_label_get_text(snooze_label), "5 分钟后提醒") == 0);
     contact(120, 294, LV_INDEV_STATE_RELEASED);
     assert(sends == prior);
+#if CONFIG_GUDU_SPRITES
+    assert(panel[147][120].full != lv_color_hex(COLOR_BG).full);
+    assert(panel[148][120].full == lv_color_hex(COLOR_BG).full);
+#endif
     save_screen("reminder");
 
     int64_t first = latest.drink.reminder_start_ms;
@@ -439,11 +450,22 @@ int main(void)
     assert(pwm == 35 && visible == DRINK_UI_REMINDER);
     at(first + DRINK_FSM_REPEAT_MS);
     assert(pwm == 100 && drink_ui_reminder_tier(&latest.drink) == 1);
+    assert(screens[visible].pose.fullness == 65);
+    at(first + 3 * DRINK_FSM_REPEAT_MS);
+    assert(pwm == 100 && drink_ui_reminder_tier(&latest.drink) == 2);
+    assert(screens[visible].pose.fullness == 45);
+    drink_fsm_snapshot_t long_wait = latest.drink;
+    long_wait.now_ms = first + 6 * DRINK_FSM_REPEAT_MS;
+    assert(drink_ui_fill(&flow, &long_wait) == 20);
     assert(latest.drink.confirmed_count == 1 && draft.interval_minutes == 55);
     tap(120, 282);
     assert(command.kind == DIAG_EVENT_SNOOZE);
     accept_drink_command();
     assert(visible == DRINK_UI_SNOOZED && flow.feedback_fill == 45 && latest.drink.confirmed_count == 1);
+    at(latest.drink.last_snooze_ms + 320);
+    assert(screens[visible].pose.nod == 12 && screens[visible].pose.face == GUDU_NOD);
+    assert(screens[visible].pose.fullness == 45 && screens[visible].pose.lift == 0);
+    save_screen("snoozed");
     at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
     tap(206, 49);
@@ -459,8 +481,11 @@ int main(void)
     tap(120, 222);
     accept_drink_command();
     assert(visible == DRINK_UI_CONFIRMED && flow.feedback_fill == 45);
-    frame(650);
-    assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift > 0);
+    assert(screens[visible].pose.fullness >= 45 && screens[visible].pose.fullness < 61);
+    assert(screens[visible].pose.face == GUDU_SMILE && screens[visible].pose.lift == 0);
+    at(latest.drink.last_confirm_ms + 650);
+    assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift == 19);
+    assert(screens[visible].pose.face == GUDU_HAPPY);
     save_screen("confirmed");
     at(latest.drink.last_confirm_ms + DRINK_UI_CONFIRM_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 60 && latest.settings.interval_minutes == 50);
@@ -502,6 +527,7 @@ int main(void)
     assert(draft.interval_minutes == 55 && draft.style == DRINK_STYLE_PLAYFUL);
     at(latest.drink.next_reminder_ms);
     assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(screens[visible].pose.fullness == 65);
     assert(strcmp(lv_label_get_text(snooze_label), "15 秒后提醒") == 0);
     tap(120, 282);
     assert(command.kind == DIAG_EVENT_SNOOZE && command.short_mode);

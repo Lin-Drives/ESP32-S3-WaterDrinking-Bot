@@ -55,3 +55,12 @@ menu "Example Configuration"
         bool "This enables BLE 4.2 features."
         default y 
 endmenu
+
+menu "Water reminder"
+    config GUDU_SPRITES
+        bool "Gudu sprite artwork"
+        default y
+        help
+            Draw the prepared RGB565 alpha sprites from Flash. Disable this option
+            to use the geometric character renderer.
+endmenu

@@ -14,7 +14,11 @@ done
 cd "$lvgl"
 # Vendored LVGL source paths contain no whitespace.
 set -- $(find src -name '*.c' -print)
-${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_MEM_SIZE=49152 \
+sprites=${GUDU_SPRITES:-1}
+if [ "$sprites" = 1 ]; then
+    set -- "$@" "$project/main/ui/gudu_assets.c"
+fi
+${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_COLOR_DEPTH=16 -DLV_MEM_SIZE=49152 -DCONFIG_GUDU_SPRITES="$sprites" \
   -I "$lvgl" -I "$project/main/ui" -I "$project/main/app" -I "$tests" \
   -I "$root/tests/drink_settings" -I "$tmp" -I "$project/main/LVGL_Driver" \
   "$tests/test_drink_ui.c" "$project/main/ui/drink_ui_flow.c" "$project/main/ui/gudu.c" \

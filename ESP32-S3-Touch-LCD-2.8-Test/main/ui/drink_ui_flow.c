@@ -3,7 +3,8 @@
  */
 #include "drink_ui_flow.h"
 
-#define FIRST_REMINDER_FILL 55U
+#define FIRST_REMINDER_FILL 65U
+#define FULLNESS_STEP 5U
 
 /**
  * @brief Navigate to a page and restart its inactivity clock.
@@ -38,7 +39,8 @@ unsigned drink_ui_reminder_tier(const drink_fsm_snapshot_t *drink)
  */
 unsigned drink_ui_fill(const drink_ui_flow_t *flow, const drink_fsm_snapshot_t *drink)
 {
-    static const unsigned waiting_fill[] = {FIRST_REMINDER_FILL, 45, 35, 20};
+    /* Keep the usual silhouette at the deadline and the first repeat. */
+    static const unsigned waiting_fill[] = {FIRST_REMINDER_FILL, FIRST_REMINDER_FILL, 45, 20};
     if (drink->phase == DRINK_FSM_REMINDING) {
         unsigned stage_fill = waiting_fill[drink_ui_reminder_tier(drink)];
         return flow->snoozed_fill < stage_fill ? flow->snoozed_fill : stage_fill;
@@ -49,8 +51,9 @@ unsigned drink_ui_fill(const drink_ui_flow_t *flow, const drink_fsm_snapshot_t *
     if (remaining >= drink->interval_ms) return 100;
     if (remaining <= 0) return FIRST_REMINDER_FILL;
     /* Remaining time in the supported rounds is at least millisecond precision. */
-    int64_t ninth = drink->interval_ms / 9 + (drink->interval_ms % 9 != 0);
-    return FIRST_REMINDER_FILL + 5 * (unsigned)(remaining / ninth);
+    const int64_t steps = (100 - FIRST_REMINDER_FILL) / FULLNESS_STEP;
+    int64_t step_ms = drink->interval_ms / steps + (drink->interval_ms % steps != 0);
+    return FIRST_REMINDER_FILL + FULLNESS_STEP * (unsigned)(remaining / step_ms);
 }
 
 /**

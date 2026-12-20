@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="576" height="216" viewBox="0 0 576 216">
+  <title>咕嘟 V1.0 · 四档轮廓与表情部件</title>
+  <desc>上排是以脚底对齐的体型。下排从左到右是眼睛、眉毛、腮红、嘴、手与脚。每个有 ID 的部件组可独立编辑和导出。</desc>
+  <defs>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#5dd1f6"/>
+      <stop offset=".62" stop-color="#64d5f4"/>
+      <stop offset="1" stop-color="#6ad8f4"/>
+    </linearGradient>
+    <linearGradient id="limb" x2="0" y2="1">
+      <stop stop-color="#4cc5ef"/>
+      <stop offset=".58" stop-color="#63d3f3"/>
+      <stop offset="1" stop-color="#68d7f3"/>
+    </linearGradient>
+    <linearGradient id="blush" x2="0" y2="1">
+      <stop stop-color="#ff9caa"/>
+      <stop offset="1" stop-color="#ff879f"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(72 132)">
+    <g id="body_full" transform="scale(.29) translate(-228 -472)">
+      <path fill="url(#water)" d="M 268,94 C 282,87 298,95 305,107 C 315,125 303,146 302,164 C 300,189 314,209 333,236 C 355,266 366,286 365,316 C 364,357 345,390 316,414 C 289,436 252,441 225,440 C 168,439 117,415 98,365 C 80,319 92,269 121,224 C 150,181 189,159 231,144 C 257,135 280,124 280,111 C 281,104 275,102 267,104 C 262,104 262,98 268,94 Z"/>
+      <path fill="none" stroke="#f6fdff" stroke-width="15" stroke-linecap="round" d="M 147,234 C 156,216 183,186 208,177"/>
+    </g>
+  </g>
+  <g transform="translate(216 132)">
+    <g id="body_daily" transform="scale(.29) translate(-582 -472)">
+      <path fill="url(#water)" d="M 620,142 C 635,135 650,143 656,155 C 665,172 653,187 651,200 C 648,223 663,240 681,263 C 700,286 707,308 704,337 C 701,375 681,405 653,422 C 632,436 604,440 581,440 C 529,439 487,418 469,379 C 450,339 459,297 481,259 C 508,216 551,196 593,182 C 617,174 630,165 630,157 C 631,150 625,149 619,150 C 614,151 615,145 620,142 Z"/>
+      <path fill="none" stroke="#f6fdff" stroke-width="14" stroke-linecap="round" d="M 510,260 C 520,242 542,222 563,215"/>
+    </g>
+  </g>
+  <g transform="translate(360 132)">
+    <g id="body_low" transform="scale(.29) translate(-928 -472)">
+      <path fill="url(#water)" d="M 993,234 C 1008,227 1023,236 1032,248 C 1040,259 1035,274 1029,284 C 1017,306 1031,315 1043,329 C 1055,344 1061,360 1060,377 C 1057,410 1035,430 1007,442 C 986,450 956,453 926,453 C 867,453 819,438 804,404 C 790,377 795,349 811,326 C 838,283 900,265 954,262 C 980,261 1000,260 1003,250 C 1006,244 1000,239 993,240 C 988,241 988,236 993,234 Z"/>
+      <path fill="none" stroke="#f6fdff" stroke-width="13" stroke-linecap="round" d="M 850,320 C 864,305 883,294 904,290"/>
+    </g>
+  </g>
+  <g transform="translate(504 132)">
+    <g id="body_flat" transform="scale(.29) translate(-1292 -472)">
+      <path fill="url(#water)" d="M 1153,411 C 1154,386 1174,368 1202,352 C 1236,334 1276,329 1312,330 C 1343,331 1351,333 1377,325 C 1401,317 1427,323 1442,337 C 1454,348 1454,365 1444,374 C 1435,382 1421,376 1421,365 C 1422,356 1417,350 1409,350 C 1399,348 1392,355 1392,363 C 1391,376 1405,380 1415,389 C 1428,399 1432,409 1431,421 C 1428,444 1395,454 1352,457 C 1304,460 1257,458 1213,452 C 1177,447 1151,435 1153,411 Z"/>
+      <path fill="none" stroke="#f6fdff" stroke-width="12" stroke-linecap="round" d="M 1206,370 C 1220,359 1239,351 1261,348"/>
+    </g>
+  </g>
+
+  <g transform="translate(27 173)">
+    <g id="eye_open">
+      <ellipse cx="0" cy="0" rx="6.2" ry="8.4" fill="#0d1735"/>
+      <ellipse cx="1.3" cy="-3.2" rx="2.7" ry="3.0" fill="#fff"/>
+      <circle cx="-2.1" cy="2.8" r="1.15" fill="#f3fbff"/>
+    </g>
+  </g>
+  <g transform="translate(79 173)">
+    <g id="eye_closed">
+      <path d="M -5.2,0.1 C -2.8,3.6 2.6,4.2 5.2,0" fill="none" stroke="#0d1735" stroke-width="1.9" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(131 173)">
+    <g id="eye_happy">
+      <path d="M -5.35,1.5 C -3.8,-3.25 3.7,-3.25 5.35,1.5" fill="none" stroke="#0d1735" stroke-width="2" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(183 173)">
+    <g id="brow">
+      <path d="M -3.6,0.5 C -1.4,0.55 1,-.25 3.2,-2.2" fill="none" stroke="#0d1735" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(235 173)">
+    <g id="cheek">
+      <ellipse cx="0" cy="0" rx="6.8" ry="4.65" fill="url(#blush)"/>
+    </g>
+  </g>
+  <g transform="translate(287 173)">
+    <g id="mouth_smile">
+      <path d="M -6.2,-2 C -3.9,3.4 3.9,3.4 6.2,-2" fill="none" stroke="#0d1735" stroke-width="2.15" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(339 173)">
+    <g id="mouth_concern">
+      <path d="M -3.2,.8 C -1.65,-1.9 1.7,-1.9 3.2,.8" fill="none" stroke="#0d1735" stroke-width="1.85" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(391 173)">
+    <g id="mouth_happy">
+      <path d="M -7,-3.6 C -6.7,-5.8 -4.6,-4.5 -3,-4.1 C -.8,-3.5 1.1,-3.6 3.2,-4.1 C 5.8,-5 7.2,-5.7 7.1,-2.1 C 7,3.9 3.4,8.8 0,9 C -3.4,9.1 -7.4,3.4 -7,-3.6 Z" fill="#c24a64"/>
+      <path d="M -5.85,3.05 C -4.3,-.2 4.15,-.4 5.9,3 C 4.3,6.75 2.1,9 0,9 C -2.1,9 -4.3,6.8 -5.85,3.05 Z" fill="#ff94a6"/>
+    </g>
+  </g>
+  <g transform="translate(443 173)">
+    <g id="hand">
+      <path fill="url(#limb)" d="M 1.8,-3.05 C -2.5,-4.65 -4.95,-6.65 -8.45,-6 C -12.8,-5.45 -13.35,-1.8 -12.45,.85 C -10.85,4.2 -6.4,5.68 -1.8,5.4 C .25,5.25 2.7,3.95 3.5,2.2 Z"/>
+      <path d="M -.9,-2 C -.75,.05 .35,2.25 2.25,3.4" fill="none" stroke="#37b9e7" stroke-width=".85" stroke-linecap="round"/>
+    </g>
+  </g>
+  <g transform="translate(548 173)">
+    <g id="hand_tucked">
+      <path fill="url(#limb)" stroke="#35b9e6" stroke-width=".65"
+            d="M -9,-2.4 C -6.9,-4.2 -2.8,-5.15 -.2,-4 C 2.3,-2.85 3.45,-.6 2.8,1.25 C 1.6,4.8 -5.1,5.8 -8.6,3.35 C -10.25,2.25 -10.5,-.9 -9,-2.4 Z"/>
+    </g>
+  </g>
+  <g transform="translate(495 173)">
+    <g id="foot">
+      <path fill="url(#limb)" d="M -9,-5 C -8.6,-8 -4.65,-11.85 -.2,-12 C 4.1,-12.15 8.9,-10.05 9.45,-6.2 C 10.3,-2.45 6.35,-.1 1.8,0 C -3.75,.05 -9.6,-1.5 -9,-5 Z"/>
+      <path d="M -6.4,-9.1 C -3,-11.65 2.2,-12.05 6.65,-9.15" fill="none" stroke="#39bde8" stroke-width=".7" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>
