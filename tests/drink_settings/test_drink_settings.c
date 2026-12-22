@@ -60,12 +60,13 @@ static struct {
     write_kind_t staged_kind;
     write_kind_t fault;
     bool persist_on_error;
-    bool out_of_space;
+    unsigned available_entries_limit;
     unsigned intent_writes;
 } flash;
 
 #define HISTORY_HANDLE 3
 #define INTENT_INDEX (DRINK_HISTORY_WITNESS_KEY + 1)
+#define EXPECTED_PENDING_CAPACITY 100U
 
 typedef struct {
     int64_t seconds;
@@ -214,7 +215,7 @@ esp_err_t nvs_open_from_partition(const char *partition, const char *name, nvs_o
 esp_err_t nvs_get_stats(const char *partition, nvs_stats_t *stats)
 {
     (void)partition;
-    stats->available_entries = flash.out_of_space ? 0 : 300;
+    stats->available_entries = flash.available_entries_limit ? flash.available_entries_limit : 300;
     return ESP_OK;
 }
 
@@ -882,11 +883,12 @@ static void confirmation_capacity_and_retry(void)
     drink_timer_store_t timer;
     start_confirmation(&confirmation, &timer);
     drink_clock_reading_t clock = { true, { { 2026, 12, 1 }, 12, 0, 0 } };
-    flash.out_of_space = true;
+    /* 154 for the snapshot, 4 for the intent, 5 for append and 48 reserved. */
+    flash.available_entries_limit = 210;
     assert(drink_confirmation_prepare(&confirmation, &timer, 60, 0, &clock, DRINK_HISTORY_EARLY, 0) ==
            DRINK_HISTORY_FULL);
     assert(flash.intent_writes == 0 && confirmation.stage == DRINK_CONFIRM_IDLE);
-    flash.out_of_space = false;
+    flash.available_entries_limit = 211;
 
     /* A failed intent known to be absent leaves the ID available to a later tap. */
     flash.fault = WRITE_INTENT;
@@ -895,6 +897,7 @@ static void confirmation_capacity_and_retry(void)
     assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_NOT_FOUND);
     assert(confirmation.stage == DRINK_CONFIRM_IDLE);
     flash.fault = WRITE_NONE;
+    flash.available_entries_limit = 0;
 
     for (uint8_t date = 1; date <= 7; ++date) {
         clock.local.date.day = date;
@@ -903,6 +906,12 @@ static void confirmation_capacity_and_retry(void)
         settle_confirmation(&confirmation, &timer);
     }
     clock.local.date.day = 8;
+    /* Reclaiming the oldest day requires another delta and witness. */
+    flash.available_entries_limit = 215;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 8, &clock, DRINK_HISTORY_EARLY, 0) ==
+           DRINK_HISTORY_FULL);
+    assert(confirmation.stage == DRINK_CONFIRM_IDLE && flash.blobs[INTENT_INDEX].size == 0);
+    flash.available_entries_limit = 216;
     assert(drink_confirmation_prepare(&confirmation, &timer, 60, 8, &clock, DRINK_HISTORY_EARLY, 0) == DRINK_HISTORY_OK);
     assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_OK);
     uint64_t same_boot = confirmation.boot;
@@ -911,6 +920,7 @@ static void confirmation_capacity_and_retry(void)
     assert(drink_confirmation_step(&confirmation, &timer, 60) == DRINK_HISTORY_IO);
     flash.fault = WRITE_NONE;
     settle_confirmation(&confirmation, &timer);
+    flash.available_entries_limit = 0;
     assert(confirmation.boot == same_boot);
     drink_history_day_t day;
     assert(drink_history_day(confirmation.history, (drink_local_date_t){ 2026, 12, 1 }, &day) ==
@@ -920,15 +930,71 @@ static void confirmation_capacity_and_retry(void)
     assert(drink_confirmation_prepare(&confirmation, &timer, 60, 9, &clock, DRINK_HISTORY_EARLY, 0) ==
            DRINK_HISTORY_EXPIRED);
 
+    drink_history_id_t first_pending;
+    assert(drink_history_next_id(confirmation.history, &first_pending) == DRINK_HISTORY_OK);
     clock.valid = false;
-    for (unsigned i = 0; i < DRINK_HISTORY_MAX_PENDING; ++i) {
-        assert(drink_confirmation_prepare(&confirmation, &timer, 60, 10 + i, &clock, DRINK_HISTORY_EARLY, 0) ==
-               DRINK_HISTORY_OK);
+    for (unsigned i = 1; i <= EXPECTED_PENDING_CAPACITY; ++i) {
+        drink_history_result_t prepared = drink_confirmation_prepare(&confirmation, &timer, 60, 1000 * i,
+                                                                      &clock, DRINK_HISTORY_EARLY, 250);
+        if (prepared != DRINK_HISTORY_OK) {
+            fprintf(stderr, "Preparing pending confirmation %u failed with history result %d\n", i, prepared);
+        }
+        assert(prepared == DRINK_HISTORY_OK);
         settle_confirmation(&confirmation, &timer);
     }
-    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 100, &clock, DRINK_HISTORY_EARLY, 0) ==
+    restart_confirmation(&confirmation, &timer);
+    settle_confirmation(&confirmation, &timer);
+    assert(confirmation.boot == first_pending.boot + 1);
+    drink_history_event_t pending;
+    for (unsigned i = 0; i < EXPECTED_PENDING_CAPACITY; ++i) {
+        unsigned original = EXPECTED_PENDING_CAPACITY - i;
+        assert(drink_history_pending(confirmation.history, i, &pending) == DRINK_HISTORY_OK);
+        assert(pending.id.boot == first_pending.boot && pending.id.sequence == first_pending.sequence + original - 1);
+        assert(pending.when.boot_id == first_pending.boot && pending.when.monotonic_ms == 1000 * original &&
+               pending.when.status == DRINK_RECORD_DATE_PENDING && pending.source == DRINK_HISTORY_EARLY &&
+               pending.amount_ml == 250);
+    }
+    assert(drink_history_pending(confirmation.history, EXPECTED_PENDING_CAPACITY, &pending) == DRINK_HISTORY_NOT_FOUND);
+
+    unsigned intent_writes = flash.intent_writes;
+    unsigned timer_writes = flash.timer_writes;
+    uint64_t timer_stored = flash.timer_stored;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 1000, &clock, DRINK_HISTORY_EARLY, 0) ==
            DRINK_HISTORY_FULL);
+    assert(confirmation.stage == DRINK_CONFIRM_IDLE && flash.blobs[INTENT_INDEX].size == 0 &&
+           flash.intent_writes == intent_writes && flash.timer_writes == timer_writes && flash.timer_stored == timer_stored);
+    drink_history_id_t next;
+    assert(drink_history_next_id(confirmation.history, &next) == DRINK_HISTORY_OK &&
+           next.boot == confirmation.boot && next.sequence == 1);
+
+    clock.valid = true;
+    clock.local.date.day = 8;
+    assert(drink_confirmation_prepare(&confirmation, &timer, 60, 2000, &clock, DRINK_HISTORY_EARLY, 250) ==
+           DRINK_HISTORY_OK);
+    settle_confirmation(&confirmation, &timer);
+    assert(drink_history_day(confirmation.history, clock.local.date, &day) == DRINK_HISTORY_OK);
+    assert(day.count == 2 && day.measured_count == 1 && day.total_ml == 250);
+    assert(drink_history_pending(confirmation.history, EXPECTED_PENDING_CAPACITY - 1, &pending) == DRINK_HISTORY_OK);
+    assert(pending.id.boot == first_pending.boot && pending.id.sequence == first_pending.sequence);
     drink_confirmation_reopen(&confirmation);
+
+    static const scripted_step_t full_queue_script[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .timeout = true },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 1, .round = 1 } },
+    };
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    timeline = full_queue_script;
+    timeline_length = sizeof(full_queue_script) / sizeof(full_queue_script[0]);
+    step = published = 0;
+    clock_us = 0;
+    if (setjmp(stop_task) == 0) diag_app_task(NULL);
+    assert(published == timeline_length + 1 && snapshots[2].pending_count == EXPECTED_PENDING_CAPACITY);
+    assert(snapshots[3].record_status == DIAG_RECORD_FULL && snapshots[3].has_confirm_result &&
+           snapshots[3].confirm_result == DRINK_FSM_INVALID && snapshots[3].confirm_sequence == 1 &&
+           snapshots[3].pending_count == EXPECTED_PENDING_CAPACITY);
+    assert(snapshots[3].drink.round == 1 && snapshots[3].drink.confirmed_count == 0 &&
+           snapshots[3].drink.next_reminder_ms == snapshots[2].drink.next_reminder_ms);
 }
 
 /** @brief Send daily commands through the App and check midnight, rollback and short-mode isolation. */

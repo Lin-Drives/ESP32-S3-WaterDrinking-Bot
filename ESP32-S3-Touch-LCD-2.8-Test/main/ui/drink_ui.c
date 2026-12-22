@@ -28,6 +28,8 @@ LV_FONT_DECLARE(drink_font_clock);
 #define STRESS_STEP_MS 100
 #define MOTION_INTERVAL_CAPACITY 48
 #define MOTION_PERIOD_MS 40
+#define EXPAND_REPEAT_US 400000
+#define EXPAND_REPEAT_RADIUS_PX 24
 
 typedef enum {
     UI_OPEN_SETTINGS,
@@ -124,6 +126,11 @@ static char short_snooze_text[32];
 static unsigned diagnostic_brightness = 70;
 static int64_t touch_input_us;
 static drink_ui_page_t touch_destination;
+static struct {
+    lv_point_t origin;
+    int64_t until_us;
+    bool awaiting_release;
+} expand_repeat;
 static int64_t confirm_touch_us;
 static uint32_t confirm_touch_sequence;
 static bool confirm_committed;
@@ -203,8 +210,6 @@ static const char *const save_text[] = {
     [DRINK_SETTINGS_TEST_MODE] = "测试中不可保存",
 };
 static const char *const intake_save_text[] = {
-    [DRINK_INTAKE_SAVED] = "已保存",
-    [DRINK_INTAKE_UNCHANGED] = "设置未变更",
     [DRINK_INTAKE_INVALID] = "设置值无效",
     [DRINK_INTAKE_WRITE_UNAVAILABLE] = "存储不可用",
     [DRINK_INTAKE_WRITE_FAILED] = "保存失败，请重试",
@@ -290,6 +295,7 @@ static void enter_intake(int64_t now_ms)
 {
     intake_draft = latest.intake;
     show_intake_draft();
+    set_static_text(lv_obj_get_child(intake_save, 0), "保存");
     const char *status = "";
     if (latest.intake_load_result == DRINK_INTAKE_READ_FAILED ||
         latest.intake_load_result == DRINK_INTAKE_NEWER_VERSION) {
@@ -329,7 +335,8 @@ static void click_intake(uintptr_t control, int64_t now_us)
         }
         intake_pending = sequence;
         intake_wait(true);
-        set_static_text(status, "保存中");
+        set_static_text(lv_obj_get_child(intake_save, 0), "保存中");
+        set_static_text(status, "");
         return;
     }
 
@@ -355,6 +362,7 @@ static void click_intake(uintptr_t control, int64_t now_us)
         break;
     }
     show_intake_draft();
+    set_static_text(lv_obj_get_child(intake_save, 0), "保存");
     set_static_text(status, "");
 }
 
@@ -601,10 +609,46 @@ static void press(lv_event_t *event)
     int64_t now_ms = esp_timer_get_time() / 1000;
     flow.activity_ms = now_ms;
     if (flow.page == DRINK_UI_HOME && latest.drink.round != 0) {
-        lv_indev_wait_release(lv_indev_get_act());
+        lv_indev_t *pointer = lv_indev_get_act();
+        lv_indev_get_point(pointer, &expand_repeat.origin);
+        expand_repeat.awaiting_release = true;
+        lv_indev_wait_release(pointer);
         expect_touch_page(DRINK_UI_CONTROLS);
         drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
     }
+}
+
+/**
+ * @brief Start the repeat window when a consumed touch is lifted.
+ * @param[in] event LVGL press-lost event emitted by the wait-for-release path.
+ */
+static void expand_release(lv_event_t *event)
+{
+    (void)event;
+    if (!expand_repeat.awaiting_release) return;
+    expand_repeat.awaiting_release = false;
+    expand_repeat.until_us = esp_timer_get_time() + EXPAND_REPEAT_US;
+}
+
+/**
+ * @brief Consume a repeat press near the point that expanded the controls.
+ * @param[in] event LVGL pressed event on the controls background or confirm button.
+ */
+static void guard_expand_repeat(lv_event_t *event)
+{
+    (void)event;
+    if (flow.page != DRINK_UI_CONTROLS || visible != DRINK_UI_CONTROLS ||
+        esp_timer_get_time() >= expand_repeat.until_us) return;
+
+    lv_indev_t *pointer = lv_indev_get_act();
+    lv_point_t point;
+    lv_indev_get_point(pointer, &point);
+    int32_t dx = (int32_t)point.x - expand_repeat.origin.x;
+    int32_t dy = (int32_t)point.y - expand_repeat.origin.y;
+    if (dx * dx + dy * dy > EXPAND_REPEAT_RADIUS_PX * EXPAND_REPEAT_RADIUS_PX) return;
+
+    expand_repeat.awaiting_release = true;
+    lv_indev_wait_release(pointer);
 }
 
 /**
@@ -715,10 +759,12 @@ static void create_home(void)
 {
     screen_t *home = &screens[DRINK_UI_HOME];
     make_screen(DRINK_UI_HOME);
-    label(home->root, "咕嘟", 0, 43, 240, NULL);
-    home->actor = gudu_create(home->root, 48, 82, 144, &home->pose);
-    home->time = label(home->root, "--:--", 0, 248, 240, NULL);
-    label(home->root, "轻触展开", 0, 284, 240, NULL);
+    label(home->root, "咕嘟", 0, 41, 240, NULL);
+    home->message = label(home->root, "轻触展开", 0, 68, 240, NULL);
+    lv_obj_set_style_text_color(home->message, lv_color_hex(COLOR_PRIMARY), 0);
+    home->actor = gudu_create(home->root, 48, 98, 144, &home->pose);
+    home->time = label(home->root, "--:--", 0, 252, 240, NULL);
+    lv_obj_add_event_cb(home->root, expand_release, LV_EVENT_PRESS_LOST, NULL);
 
     screen_t *controls = &screens[DRINK_UI_CONTROLS];
     make_screen(DRINK_UI_CONTROLS);
@@ -739,7 +785,11 @@ static void create_home(void)
     lv_obj_set_style_bg_color(today_bar, lv_color_hex(COLOR_PRIMARY), LV_PART_INDICATOR);
     lv_obj_add_flag(today_bar, LV_OBJ_FLAG_HIDDEN);
     controls->status = label(controls->root, "", 0, 237, 240, NULL);
-    button(controls->root, "已喝水", 16, 264, 208, 43, UI_CONFIRM, true);
+    lv_obj_t *confirm = button(controls->root, "已喝水", 16, 264, 208, 43, UI_CONFIRM, true);
+    lv_obj_add_event_cb(controls->root, guard_expand_repeat, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(controls->root, expand_release, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(confirm, guard_expand_repeat, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(confirm, expand_release, LV_EVENT_PRESS_LOST, NULL);
     home->mode = label(home->root, "", 0, 9, 240, NULL);
 }
 
@@ -983,7 +1033,10 @@ static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
         intake_pending = 0;
         intake_wait(false);
         show_intake_draft();
-        set_static_text(screens[DRINK_UI_INTAKE].status, intake_save_text[latest.intake_save_result]);
+        bool saved = latest.intake_save_result == DRINK_INTAKE_SAVED ||
+                     latest.intake_save_result == DRINK_INTAKE_UNCHANGED;
+        set_static_text(lv_obj_get_child(intake_save, 0), saved ? "已保存" : "保存");
+        set_static_text(screens[DRINK_UI_INTAKE].status, saved ? "" : intake_save_text[latest.intake_save_result]);
         if (flow.page == DRINK_UI_INTAKE) flow.activity_ms = now_ms;
     }
     bool confirm_ack = latest.has_confirm_result && confirm_guard_acknowledge(&confirmation_guard, latest.confirm_sequence);
@@ -1112,6 +1165,10 @@ static void show_page(lv_indev_t *pointer)
     if (visible == flow.page) return;
     if (pointer->proc.state == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(pointer);
     drink_ui_page_t previous = visible;
+    if (previous != DRINK_UI_HOME || flow.page != DRINK_UI_CONTROLS) {
+        expand_repeat.awaiting_release = false;
+        expand_repeat.until_us = 0;
+    }
     bool stress_switch = stress.active && flow.page != DRINK_UI_REMINDER;
     visible = flow.page;
     lv_scr_load(screens[visible].root);

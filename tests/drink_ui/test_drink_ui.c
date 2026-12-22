@@ -376,6 +376,7 @@ static void test_intake_editor(void)
     tap(175, 297);
     assert(command.kind == DIAG_EVENT_SAVE_INTAKE && intake_pending == command.sequence);
     assert(command.intake.goal_ml == 4000 && command.intake.amount_ml == 250);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存中") == 0);
     backend.intake_save_sequence = command.sequence + 1;
     frame(35);
     tap(60, 297);
@@ -384,6 +385,7 @@ static void test_intake_editor(void)
     backend.intake_save_result = DRINK_INTAKE_WRITE_FAILED;
     frame(35);
     assert(!intake_pending && !latest.intake.goal_ml && intake_draft.goal_ml == 4000);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存") == 0);
     assert(strcmp(lv_label_get_text(screens[visible].status), "保存失败，请重试") == 0);
     save_screen("intake-failure");
     tap(175, 297);
@@ -392,7 +394,17 @@ static void test_intake_editor(void)
     backend.intake_save_result = DRINK_INTAKE_SAVED;
     frame(35);
     assert(!intake_pending && latest.intake.goal_ml == 4000 && latest.intake.amount_ml == 250);
-    assert(strcmp(lv_label_get_text(screens[visible].status), "已保存") == 0);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "已保存") == 0);
+    assert(lv_label_get_text(screens[visible].status)[0] == '\0');
+    save_screen("intake-saved");
+
+    tap(175, 297);
+    backend.intake_save_sequence = command.sequence;
+    backend.intake_save_result = DRINK_INTAKE_UNCHANGED;
+    frame(35);
+    assert(!intake_pending && strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "已保存") == 0);
+    tap(92, 235);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存") == 0);
     tap(60, 297);
 
     tap(90, 296);
@@ -403,7 +415,7 @@ static void test_intake_editor(void)
     tap(203, 234);
     assert(intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 0);
     tap(60, 297);
-    assert(visible == DRINK_UI_SETTINGS && sends == before + 2);
+    assert(visible == DRINK_UI_SETTINGS && sends == before + 3);
     tap(35, 295);
     assert(visible == DRINK_UI_CONTROLS);
 }
@@ -544,18 +556,34 @@ int main(void)
     assert(panel[135][65].full == lv_color_hex(COLOR_BG).full);
 #endif
     save_screen("home");
+    lv_area_t hint_area;
+    lv_obj_get_coords(screens[DRINK_UI_HOME].message, &hint_area);
 
-    /* First touch over the future confirmation button must never record a drink. */
-    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    /* Opening over the future confirm button and repeating there must never record a drink. */
+    contact(120, 290, LV_INDEV_STATE_PRESSED);
     assert(visible == DRINK_UI_CONTROLS && sends == 0);
     frame(800);
-    contact(120, 280, LV_INDEV_STATE_RELEASED);
+    contact(120, 290, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+    tap(120, 290);
+    assert(sends == 0);
+
+    /* This repeat starts inside the window and releases beyond it while still a short click. */
+    frame(210);
+    contact(126, 285, LV_INDEV_STATE_PRESSED);
+    frame(110);
+    contact(126, 285, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+    tap(120, 290);
     assert(sends == 0);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "待校时") == 0);
     assert(strcmp(lv_label_get_text(today_count), "今日待校时") == 0);
+    lv_obj_t *confirm = lv_obj_get_child(screens[visible].root, -1);
+    assert(lv_obj_get_y(confirm) - (hint_area.y1 + hint_area.y2) / 2 >= 55);
     save_screen("controls");
 
     /* A long press on an active button and an unsuccessful enqueue must never record. */
+    frame(400);
     contact(120, 280, LV_INDEV_STATE_PRESSED);
     frame(800);
     contact(120, 280, LV_INDEV_STATE_RELEASED);
@@ -774,7 +802,9 @@ int main(void)
     frame(35);
     assert(visible == DRINK_UI_HOME && !mode_pending);
     assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
-    tap(120, 220);
+    save_screen("home-short");
+    tap(120, 78);
+    assert(visible == DRINK_UI_CONTROLS);
     tap(200, 28);
     tap(205, 70);
     tap(120, 190);
@@ -835,6 +865,18 @@ int main(void)
     assert(visible == DRINK_UI_CONTROLS);
     test_intake_preemption();
 
+    /* A distinct touch on the same button can confirm immediately after expansion. */
+    frame(15000);
+    assert(visible == DRINK_UI_HOME);
+    before = sends;
+    uint64_t count = latest.drink.confirmed_count;
+    tap(120, 290);
+    assert(visible == DRINK_UI_CONTROLS && sends == before);
+    tap(175, 290);
+    assert(sends == before + 1 && command.kind == DIAG_EVENT_CONFIRM);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == count + 1);
+
     for (unsigned style = 0; style < DRINK_STYLE_COUNT; ++style) {
         for (unsigned tier = 0; tier < 4; ++tier) check_caption(reminder_text[style][tier], &drink_font_zh, 224);
         check_caption(reminder_text[style][0], &drink_font_zh, 166);
@@ -848,7 +890,7 @@ int main(void)
     check_caption("开启后，在 Mac 发送时间", &drink_font_zh, 230);
     check_caption("请核对并确认 · 60 秒", &drink_font_zh, 230);
     check_caption("测试中不可校时", &drink_font_zh, 240);
-    check_caption("待核对 16 次", &drink_font_zh, 240);
+    check_caption("待核对 100 次", &drink_font_zh, 240);
     for (unsigned status = DIAG_RECORD_WAITING; status <= DIAG_RECORD_UNAVAILABLE; ++status) {
         check_caption(record_text[status], &drink_font_zh, 240);
     }

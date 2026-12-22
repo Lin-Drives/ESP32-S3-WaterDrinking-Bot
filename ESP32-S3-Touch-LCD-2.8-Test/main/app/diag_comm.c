@@ -558,6 +558,9 @@ void diag_app_task(void *arg)
                 ESP_LOGI(TAG, "save seq=%lu result=%d minutes=%u style=%d",
                          (unsigned long)snapshot.save_sequence, snapshot.save_result,
                          (unsigned)snapshot.settings.interval_minutes, snapshot.settings.style);
+            } else if (event.kind == DIAG_EVENT_SAVE_INTAKE) {
+                ESP_LOGI(TAG, "intake save seq=%lu result=%d", (unsigned long)snapshot.intake_save_sequence,
+                         snapshot.intake_save_result);
             }
         }
         if (timer_changed) {
