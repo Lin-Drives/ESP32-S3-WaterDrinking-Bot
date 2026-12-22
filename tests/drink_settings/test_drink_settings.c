@@ -1524,6 +1524,32 @@ static void app_power_and_shutdown(void)
     assert(snapshots[0].settings.style == DRINK_STYLE_BRIEF && snapshots[0].drink.next_reminder_ms == 3592000);
 }
 
+/** @brief Cut the battery latch after a sustained 2.8 V reading, then hold while USB remains. */
+static void app_low_voltage_cutoff(void)
+{
+    static const drink_power_sample_t cutoff = { DRINK_POWER_VALID, DRINK_POWER_SOURCE_UNKNOWN, 2700 };
+    scripted_step_t actions[12];
+    memset(actions, 0, sizeof(actions));
+    for (int i = 0; i < 12; ++i) {
+        actions[i].seconds = i + 1;
+        actions[i].timeout = true;
+        actions[i].power = cutoff;
+    }
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    power_fixture.sample = cutoff;
+    run_app_timeline(actions, 12);
+    assert(snapshots[12].power.level == DRINK_POWER_CUTOFF);
+    assert(snapshots[12].shutdown_result == DIAG_SHUTDOWN_STILL_POWERED);
+    assert(power_fixture.release_count == 1 && power_fixture.restore_count == 1);
+
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    const scripted_step_t reboot[] = {{ .seconds = 1, .timeout = true }};
+    run_app_timeline(reboot, 1);
+    assert(snapshots[0].drink.next_reminder_ms > 0);
+}
+
 /** @brief Run the host persistence and App integration suites.
  * @return Zero after all assertions pass.
  */
@@ -1547,6 +1573,7 @@ int main(void)
     app_combined_intake_and_recovery();
     app_history_pages_and_corrections();
     app_power_and_shutdown();
+    app_low_voltage_cutoff();
     puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define DRINK_POWER_SAMPLE_MS 1000
+#define DRINK_POWER_SAMPLE_MS 100
 #define DRINK_POWER_FILTER_SAMPLES 5
 #define DRINK_POWER_KEY_POLL_MS 20
 #define DRINK_POWER_KEY_DEBOUNCE_MS 60
@@ -37,6 +37,7 @@ typedef enum {
     DRINK_POWER_NORMAL,
     DRINK_POWER_LOW,
     DRINK_POWER_CRITICAL,
+    DRINK_POWER_CUTOFF,
 } drink_power_level_t;
 
 typedef struct {
@@ -64,6 +65,7 @@ typedef struct {
     uint16_t maximum_mv;
     drink_power_band_t low;
     drink_power_band_t critical;
+    drink_power_band_t cutoff;
 } drink_power_limits_t;
 
 typedef struct {
@@ -80,6 +82,7 @@ typedef struct {
     uint8_t next;
     drink_power_dwell_t low;
     drink_power_dwell_t critical;
+    drink_power_dwell_t cutoff;
 } drink_power_monitor_t;
 
 typedef struct {
@@ -95,7 +98,7 @@ typedef struct {
 extern const drink_power_limits_t drink_power_limits;
 
 /**
- * @brief Filter a terminal sample and qualify low-voltage states by time and hysteresis.
+ * @brief Average a terminal sample window and qualify low-voltage states by time and hysteresis.
  * @param[in,out] monitor Boot-local, initially zeroed filter state.
  * @param[in] limits Board advisory thresholds in millivolts and milliseconds.
  * @param[in] sample Calibrated terminal voltage and independently established source, if any.
@@ -108,9 +111,16 @@ drink_power_view_t drink_power_observe(drink_power_monitor_t *monitor, const dri
 /**
  * @brief Check whether the current view calls for lower idle backlight brightness.
  * @param[in] view Published battery-terminal view.
- * @return True for a valid low or critical terminal reading when the source may be the battery.
+ * @return True for a valid low, critical or cutoff reading when the source may be the battery.
  */
 bool drink_power_economy(drink_power_view_t view);
+
+/**
+ * @brief Check whether the filtered terminal voltage has entered the cutoff band.
+ * @param[in] view Published battery-terminal view.
+ * @return True when a possibly battery-powered device should save state and release the latch.
+ */
+bool drink_power_cutoff(drink_power_view_t view);
 
 /**
  * @brief Emit one shutdown gesture on release after a new, debounced long press.

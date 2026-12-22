@@ -1,35 +1,29 @@
 /** @file
- * @brief Filter calibrated battery-terminal samples and debounce the power button.
+ * @brief Average calibrated battery-terminal samples and debounce the power button.
  */
 #include "drink_power.h"
 
-#define POWER_MAX_SAMPLE_GAP_MS (2 * DRINK_POWER_SAMPLE_MS + 500)
+#define POWER_MAX_SAMPLE_GAP_MS 2500
 #define POWER_MAX_KEY_GAP_MS (5 * DRINK_POWER_KEY_POLL_MS)
 
 const drink_power_limits_t drink_power_limits = {
-    .minimum_mv = 2500,
+    .minimum_mv = 2000,
     .maximum_mv = 4600,
-    .low = { .enter_mv = 3500, .exit_mv = 3620, .enter_ms = 5000, .exit_ms = 8000 },
-    .critical = { .enter_mv = 3300, .exit_mv = 3420, .enter_ms = 3000, .exit_ms = 8000 },
+    .low = { .enter_mv = 3200, .exit_mv = 3320, .enter_ms = 5000, .exit_ms = 8000 },
+    .critical = { .enter_mv = 3000, .exit_mv = 3120, .enter_ms = 3000, .exit_ms = 8000 },
+    .cutoff = { .enter_mv = 2800, .exit_mv = 2920, .enter_ms = 3000, .exit_ms = 8000 },
 };
 
 /**
- * @brief Pick the middle voltage without changing the sample ring.
+ * @brief Average the filled sample window and round to the nearest millivolt.
  * @param[in] values Full sample ring in millivolts.
- * @return The median millivolts.
+ * @return The sliding-average millivolts.
  */
-static uint16_t median(const uint16_t values[DRINK_POWER_FILTER_SAMPLES])
+static uint16_t sliding_average(const uint16_t values[DRINK_POWER_FILTER_SAMPLES])
 {
-    uint16_t sorted[DRINK_POWER_FILTER_SAMPLES];
-    for (unsigned i = 0; i < DRINK_POWER_FILTER_SAMPLES; ++i) {
-        unsigned j = i;
-        while (j > 0 && sorted[j - 1] > values[i]) {
-            sorted[j] = sorted[j - 1];
-            --j;
-        }
-        sorted[j] = values[i];
-    }
-    return sorted[DRINK_POWER_FILTER_SAMPLES / 2];
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < DRINK_POWER_FILTER_SAMPLES; ++i) sum += values[i];
+    return (uint16_t)((sum + DRINK_POWER_FILTER_SAMPLES / 2) / DRINK_POWER_FILTER_SAMPLES);
 }
 
 /**
@@ -89,22 +83,35 @@ drink_power_view_t drink_power_observe(drink_power_monitor_t *monitor, const dri
         return result;
     }
 
-    result.terminal_mv = median(monitor->samples);
+    result.terminal_mv = sliding_average(monitor->samples);
     update_band(&monitor->low, limits->low, result.terminal_mv, now_ms);
     update_band(&monitor->critical, limits->critical, result.terminal_mv, now_ms);
-    result.level = monitor->critical.active ? DRINK_POWER_CRITICAL :
+    update_band(&monitor->cutoff, limits->cutoff, result.terminal_mv, now_ms);
+    result.level = monitor->cutoff.active ? DRINK_POWER_CUTOFF :
+                   monitor->critical.active ? DRINK_POWER_CRITICAL :
                    monitor->low.active ? DRINK_POWER_LOW : DRINK_POWER_NORMAL;
     return result;
 }
 
 /**
- * @brief Check whether to reduce idle backlight based on qualified terminal voltage.
+ * @brief Check whether to reduce power based on qualified terminal voltage.
  * @param[in] view Published voltage and source confidence.
- * @return True when a possibly battery-powered device has a valid low or critical reading.
+ * @return True when a possibly battery-powered device has a valid pre-undervoltage or worse reading.
  */
 bool drink_power_economy(drink_power_view_t view)
 {
     return view.quality == DRINK_POWER_VALID && view.level != DRINK_POWER_NORMAL &&
+           (view.source == DRINK_POWER_SOURCE_UNKNOWN || view.source == DRINK_POWER_SOURCE_BATTERY);
+}
+
+/**
+ * @brief Check whether the filtered terminal voltage has entered the second undervoltage band.
+ * @param[in] view Published battery-terminal view.
+ * @return True when a possibly battery-powered device should save state and release the latch.
+ */
+bool drink_power_cutoff(drink_power_view_t view)
+{
+    return view.quality == DRINK_POWER_VALID && view.level == DRINK_POWER_CUTOFF &&
            (view.source == DRINK_POWER_SOURCE_UNKNOWN || view.source == DRINK_POWER_SOURCE_BATTERY);
 }
 

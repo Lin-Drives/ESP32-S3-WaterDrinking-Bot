@@ -21,7 +21,7 @@ static drink_power_view_t sample_at(drink_power_monitor_t *monitor, uint16_t mv,
 }
 
 /**
- * @brief Hold one terminal voltage across a run of 1 s samples.
+ * @brief Hold one terminal voltage across a run of 100 ms samples.
  * @param[in,out] monitor Voltage filter state.
  * @param[in] mv Terminal voltage in millivolts.
  * @param[in,out] now_ms Next sample timestamp in milliseconds.
@@ -60,7 +60,7 @@ static drink_power_view_t hold_until_level(drink_power_monitor_t *monitor, uint1
     return view;
 }
 
-/** @brief Verify warmup, the five-sample median, low and critical bands, and their recovery. */
+/** @brief Verify warmup, the sliding average, three undervoltage bands, and their recovery. */
 static void voltage_curve(void)
 {
     drink_power_monitor_t monitor = {0};
@@ -70,56 +70,81 @@ static void voltage_curve(void)
     }
     assert(sample_at(&monitor, 3900, now_ms).terminal_mv == 3900);
     now_ms += DRINK_POWER_SAMPLE_MS;
-    assert(sample_at(&monitor, 2600, now_ms).terminal_mv == 3900);
+    assert(sample_at(&monitor, 2600, now_ms).terminal_mv == 3640);
     now_ms += DRINK_POWER_SAMPLE_MS;
-    assert(hold(&monitor, 3900, &now_ms, 4000).terminal_mv == 3900);
+    assert(hold(&monitor, 3900, &now_ms, 400).terminal_mv == 3900);
 
     int64_t qualified_ms = -1;
     drink_power_view_t view = {0};
     for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
-        view = sample_at(&monitor, 3400, now_ms);
-        if (qualified_ms < 0 && view.quality == DRINK_POWER_VALID && view.terminal_mv <= 3500) {
+        view = sample_at(&monitor, 3100, now_ms);
+        if (qualified_ms < 0 && view.quality == DRINK_POWER_VALID && view.terminal_mv <= 3200) {
             qualified_ms = now_ms;
         }
     }
-    assert(view.terminal_mv == 3400 && view.level == DRINK_POWER_NORMAL && qualified_ms >= 0);
-    view = hold_until_level(&monitor, 3400, &now_ms, DRINK_POWER_NORMAL, 6000);
+    assert(view.terminal_mv == 3100 && view.level == DRINK_POWER_NORMAL && qualified_ms >= 0);
+    view = hold_until_level(&monitor, 3100, &now_ms, DRINK_POWER_NORMAL, 6000);
     assert(view.level == DRINK_POWER_LOW && now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 5000);
-    assert(drink_power_economy(view));
+    assert(drink_power_economy(view) && !drink_power_cutoff(view));
+
+    qualified_ms = -1;
+    for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
+        view = sample_at(&monitor, 2950, now_ms);
+        if (qualified_ms < 0 && view.terminal_mv <= 3000) qualified_ms = now_ms;
+    }
+    assert(view.terminal_mv == 2950 && view.level == DRINK_POWER_LOW && qualified_ms >= 0);
+    view = hold_until_level(&monitor, 2950, &now_ms, DRINK_POWER_LOW, 4000);
+    assert(view.level == DRINK_POWER_CRITICAL && now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 3000);
+    assert(!drink_power_cutoff(view));
+
+    qualified_ms = -1;
+    for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
+        view = sample_at(&monitor, 2750, now_ms);
+        if (qualified_ms < 0 && view.terminal_mv <= 2800) qualified_ms = now_ms;
+    }
+    assert(view.terminal_mv == 2750 && view.level == DRINK_POWER_CRITICAL && qualified_ms >= 0);
+    view = hold_until_level(&monitor, 2750, &now_ms, DRINK_POWER_CRITICAL, 4000);
+    assert(view.level == DRINK_POWER_CUTOFF && now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 3000);
+    assert(drink_power_cutoff(view));
+
+    qualified_ms = -1;
+    for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
+        view = sample_at(&monitor, 2950, now_ms);
+        if (qualified_ms < 0 && view.level == DRINK_POWER_CUTOFF && view.terminal_mv >= 2920) {
+            qualified_ms = now_ms;
+        }
+    }
+    assert(view.terminal_mv == 2950);
+    if (view.level == DRINK_POWER_CUTOFF) {
+        view = hold_until_level(&monitor, 2950, &now_ms, DRINK_POWER_CUTOFF, 9000);
+    }
+    assert(view.level == DRINK_POWER_CRITICAL);
+    if (qualified_ms >= 0) assert(now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 8000);
 
     qualified_ms = -1;
     for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
         view = sample_at(&monitor, 3200, now_ms);
-        if (qualified_ms < 0 && view.terminal_mv <= 3300) qualified_ms = now_ms;
-    }
-    assert(view.terminal_mv == 3200 && view.level == DRINK_POWER_LOW && qualified_ms >= 0);
-    view = hold_until_level(&monitor, 3200, &now_ms, DRINK_POWER_LOW, 4000);
-    assert(view.level == DRINK_POWER_CRITICAL && now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 3000);
-
-    qualified_ms = -1;
-    for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
-        view = sample_at(&monitor, 3500, now_ms);
-        if (qualified_ms < 0 && view.level == DRINK_POWER_CRITICAL && view.terminal_mv >= 3420) {
+        if (qualified_ms < 0 && view.level == DRINK_POWER_CRITICAL && view.terminal_mv >= 3120) {
             qualified_ms = now_ms;
         }
     }
-    assert(view.terminal_mv == 3500);
+    assert(view.terminal_mv == 3200);
     if (view.level == DRINK_POWER_CRITICAL) {
-        view = hold_until_level(&monitor, 3500, &now_ms, DRINK_POWER_CRITICAL, 9000);
+        view = hold_until_level(&monitor, 3200, &now_ms, DRINK_POWER_CRITICAL, 9000);
     }
     assert(view.level == DRINK_POWER_LOW);
     if (qualified_ms >= 0) assert(now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 8000);
 
     qualified_ms = -1;
     for (int i = 0; i < 5; ++i, now_ms += DRINK_POWER_SAMPLE_MS) {
-        view = sample_at(&monitor, 3700, now_ms);
-        if (qualified_ms < 0 && view.level == DRINK_POWER_LOW && view.terminal_mv >= 3620) {
+        view = sample_at(&monitor, 3400, now_ms);
+        if (qualified_ms < 0 && view.level == DRINK_POWER_LOW && view.terminal_mv >= 3320) {
             qualified_ms = now_ms;
         }
     }
-    assert(view.terminal_mv == 3700);
+    assert(view.terminal_mv == 3400);
     if (view.level == DRINK_POWER_LOW) {
-        view = hold_until_level(&monitor, 3700, &now_ms, DRINK_POWER_LOW, 9000);
+        view = hold_until_level(&monitor, 3400, &now_ms, DRINK_POWER_LOW, 9000);
     }
     assert(view.level == DRINK_POWER_NORMAL);
     if (qualified_ms >= 0) assert(now_ms - DRINK_POWER_SAMPLE_MS - qualified_ms >= 8000);
@@ -130,16 +155,16 @@ static void quality_and_source(void)
 {
     drink_power_monitor_t monitor = {0};
     int64_t now_ms = 0;
-    drink_power_view_t view = hold(&monitor, 3400, &now_ms, 4000);
+    drink_power_view_t view = hold(&monitor, 3100, &now_ms, 400);
     assert(view.quality == DRINK_POWER_VALID);
-    view = hold(&monitor, 3400, &now_ms, 5000);
+    view = hold(&monitor, 3100, &now_ms, 5000);
     assert(drink_power_economy(view));
 
-    drink_power_sample_t incoming = { DRINK_POWER_NO_CALIBRATION, DRINK_POWER_SOURCE_UNKNOWN, 3390 };
+    drink_power_sample_t incoming = { DRINK_POWER_NO_CALIBRATION, DRINK_POWER_SOURCE_UNKNOWN, 3090 };
     view = drink_power_observe(&monitor, &drink_power_limits, incoming, now_ms);
     assert(view.quality == DRINK_POWER_NO_CALIBRATION && !view.terminal_mv && !drink_power_economy(view));
     now_ms += DRINK_POWER_SAMPLE_MS;
-    assert(sample_at(&monitor, 3390, now_ms).quality == DRINK_POWER_WAITING);
+    assert(sample_at(&monitor, 3090, now_ms).quality == DRINK_POWER_WAITING);
 
     incoming.quality = DRINK_POWER_READ_ERROR;
     now_ms += DRINK_POWER_SAMPLE_MS;
@@ -151,9 +176,9 @@ static void quality_and_source(void)
     now_ms += DRINK_POWER_SAMPLE_MS;
     assert(sample_at(&monitor, 5000, now_ms).quality == DRINK_POWER_OUT_OF_RANGE);
     now_ms += DRINK_POWER_SAMPLE_MS;
-    assert(sample_at(&monitor, 3390, now_ms).quality == DRINK_POWER_WAITING);
+    assert(sample_at(&monitor, 3090, now_ms).quality == DRINK_POWER_WAITING);
     now_ms += 2600;
-    assert(sample_at(&monitor, 3390, now_ms).quality == DRINK_POWER_WAITING);
+    assert(sample_at(&monitor, 3090, now_ms).quality == DRINK_POWER_WAITING);
 
     incoming.quality = DRINK_POWER_VALID;
     incoming.source = DRINK_POWER_SOURCE_NO_BATTERY;
@@ -162,8 +187,8 @@ static void quality_and_source(void)
     assert(view.quality == DRINK_POWER_NO_BATTERY && !view.terminal_mv);
 
     incoming.source = DRINK_POWER_SOURCE_EXTERNAL;
-    incoming.terminal_mv = 3200;
-    view = hold(&monitor, 3200, &now_ms, 0);
+    incoming.terminal_mv = 2950;
+    view = hold(&monitor, 2950, &now_ms, 0);
     for (int i = 0; i < 4; ++i) {
         view = drink_power_observe(&monitor, &drink_power_limits, incoming, now_ms);
         now_ms += DRINK_POWER_SAMPLE_MS;
@@ -172,8 +197,8 @@ static void quality_and_source(void)
         view = drink_power_observe(&monitor, &drink_power_limits, incoming, now_ms);
         now_ms += DRINK_POWER_SAMPLE_MS;
     }
-    assert(view.quality == DRINK_POWER_VALID && view.level == DRINK_POWER_CRITICAL && view.terminal_mv == 3200);
-    assert(!drink_power_economy(view));
+    assert(view.quality == DRINK_POWER_VALID && view.level == DRINK_POWER_CRITICAL && view.terminal_mv == 2950);
+    assert(!drink_power_economy(view) && !drink_power_cutoff(view));
 
     incoming.source = DRINK_POWER_SOURCE_UNKNOWN;
     view = drink_power_observe(&monitor, &drink_power_limits,

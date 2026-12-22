@@ -119,8 +119,8 @@ drink_power_measurement_t drink_power_board_measure(void)
 }
 
 /**
- * @brief Gate manual latch release on the test build option and successful GPIO setup.
- * @return True if the firmware is configured and initialized for the test.
+ * @brief Allow manual latch release after the hold and key GPIOs are ready.
+ * @return True if power-key shutdown is configured and GPIO initialization succeeded.
  */
 bool drink_power_board_shutdown_enabled(void)
 {
@@ -134,12 +134,25 @@ bool drink_power_board_shutdown_enabled(void)
 /**
  * @brief Drive the battery latch low if the hardware key has remained released.
  * @return True if the latch output was driven low.
+ * @note Battery-only power should collapse after this release. USB may keep the MCU running.
  */
 bool drink_power_board_release(void)
 {
     if (!drink_power_board_shutdown_enabled() || drink_power_board_key_pressed()) return false;
     esp_err_t error = gpio_set_level(HOLD_GPIO, 0);
     if (error != ESP_OK) ESP_LOGE(TAG, "hold release: %s", esp_err_to_name(error));
+    return error == ESP_OK;
+}
+
+/**
+ * @brief Drive the battery latch low after a qualified 2.8 V cutoff.
+ * @return True if the latch output was driven low.
+ */
+bool drink_power_board_cut(void)
+{
+    if (!hold_ready) return false;
+    esp_err_t error = gpio_set_level(HOLD_GPIO, 0);
+    if (error != ESP_OK) ESP_LOGE(TAG, "hold cut: %s", esp_err_to_name(error));
     return error == ESP_OK;
 }
 

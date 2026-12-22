@@ -25,6 +25,7 @@ LV_FONT_DECLARE(drink_font_clock);
 #define COLOR_BUTTON 0xD4EAF2
 #define COLOR_LOW_VOLTAGE 0x88430C
 #define COLOR_CRITICAL_VOLTAGE 0x952C2C
+#define COLOR_POWER_UNKNOWN 0x7A9AAB
 
 #define STRESS_SWITCHES 100
 #define STRESS_STEP_MS 100
@@ -895,7 +896,8 @@ static void create_home(void)
     lv_obj_set_style_text_color(home->message, lv_color_hex(COLOR_PRIMARY), 0);
     home->actor = gudu_create(home->root, 48, 98, 144, &home->pose);
     home->time = label(home->root, "--:--", 0, 252, 240, NULL);
-    home->power = label(home->root, "电压未知", 4, 282, 232, NULL);
+    home->power = label(home->root, LV_SYMBOL_BATTERY_EMPTY, 204, 8, 28, LV_FONT_DEFAULT);
+    lv_obj_set_style_text_color(home->power, lv_color_hex(COLOR_POWER_UNKNOWN), 0);
     lv_obj_add_event_cb(home->root, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
 
     screen_t *controls = &screens[DRINK_UI_CONTROLS];
@@ -1837,19 +1839,61 @@ static void update_diagnostic_metrics(int64_t now_ms)
 }
 
 /**
+ * @brief Tint a power label only when its color actually changed.
+ * @param[in] view Label or icon to recolor.
+ * @param[in] color Target RGB color.
+ */
+static void set_power_color(lv_obj_t *view, uint32_t color)
+{
+    lv_color_t tint = lv_color_hex(color);
+    if (lv_obj_get_style_text_color(view, 0).full != tint.full) lv_obj_set_style_text_color(view, tint, 0);
+}
+
+/**
+ * @brief Show companionship battery state as an icon instead of a voltage reading.
+ * @param[in] view Home-page battery icon.
+ * @param[in] battery Latest published terminal view.
+ */
+static void update_home_power_icon(lv_obj_t *view, drink_power_view_t battery)
+{
+    const char *symbol = LV_SYMBOL_BATTERY_EMPTY;
+    uint32_t color = COLOR_POWER_UNKNOWN;
+    if (battery.quality == DRINK_POWER_VALID) {
+        bool warning = drink_power_economy(battery);
+        if (!warning) {
+            symbol = LV_SYMBOL_BATTERY_FULL;
+            color = COLOR_INK;
+        } else if (battery.level == DRINK_POWER_CRITICAL || battery.level == DRINK_POWER_CUTOFF) {
+            symbol = LV_SYMBOL_BATTERY_EMPTY;
+            color = COLOR_CRITICAL_VOLTAGE;
+        } else {
+            symbol = LV_SYMBOL_BATTERY_1;
+            color = COLOR_LOW_VOLTAGE;
+        }
+    }
+    set_static_text(view, symbol);
+    set_power_color(view, color);
+}
+
+/**
  * @brief Show the measured terminal voltage and any sustained low-voltage warning.
  * @param[in] view Battery label on the visible screen.
  */
 static void update_power_text(lv_obj_t *view)
 {
     drink_power_view_t battery = latest.power;
+    if (visible == DRINK_UI_HOME) {
+        update_home_power_icon(view, battery);
+        return;
+    }
     if (visible == DRINK_UI_DIAGNOSTIC) {
         char text[40];
         const char *source = battery.source == DRINK_POWER_SOURCE_EXTERNAL ? "EXT" :
                              battery.source == DRINK_POWER_SOURCE_BATTERY ? "BAT" :
                              battery.source == DRINK_POWER_SOURCE_NO_BATTERY ? "EMPTY" : "?";
         if (battery.quality == DRINK_POWER_VALID) {
-            const char *level = battery.level == DRINK_POWER_CRITICAL ? "CRIT" :
+            const char *level = battery.level == DRINK_POWER_CUTOFF ? "CUT" :
+                                battery.level == DRINK_POWER_CRITICAL ? "CRIT" :
                                 battery.level == DRINK_POWER_LOW ? "LOW" : "OK";
             snprintf(text, sizeof(text), "BAT %u mV / %s / SRC %s", (unsigned)battery.terminal_mv, level, source);
         } else {
@@ -1867,18 +1911,18 @@ static void update_power_text(lv_obj_t *view)
         set_static_text(view, "电压未知");
     } else {
         unsigned centivolts = ((unsigned)battery.terminal_mv + 5) / 10;
-        const char *caption = warning && battery.level == DRINK_POWER_CRITICAL ? "电压过低" :
-                              warning ? "电压低" : visible == DRINK_UI_HOME ? "电压约" : "";
-        const char *separator = visible == DRINK_UI_HOME ? " " : "\n";
+        const char *caption = warning && (battery.level == DRINK_POWER_CRITICAL ||
+                                          battery.level == DRINK_POWER_CUTOFF) ? "请充电" :
+                              warning ? "电压低" : "";
         char text[40];
-        snprintf(text, sizeof(text), "%s%s%u.%02u V", caption, *caption ? separator : "",
+        snprintf(text, sizeof(text), "%s%s%u.%02u V", caption, *caption ? "\n" : "",
                  centivolts / 100, centivolts % 100);
         set_changed_text(view, text);
     }
     uint32_t color = !warning ? COLOR_INK :
-                     battery.level == DRINK_POWER_CRITICAL ? COLOR_CRITICAL_VOLTAGE : COLOR_LOW_VOLTAGE;
-    lv_color_t tint = lv_color_hex(color);
-    if (lv_obj_get_style_text_color(view, 0).full != tint.full) lv_obj_set_style_text_color(view, tint, 0);
+                     (battery.level == DRINK_POWER_CRITICAL || battery.level == DRINK_POWER_CUTOFF) ?
+                     COLOR_CRITICAL_VOLTAGE : COLOR_LOW_VOLTAGE;
+    set_power_color(view, color);
 }
 
 /**
@@ -1908,6 +1952,16 @@ static void update_text(int64_t now_ms)
         if (strcmp(lv_label_get_text(view->time), time) != 0) lv_label_set_text(view->time, time);
     }
     switch (visible) {
+    case DRINK_UI_HOME:
+        if (drink_power_economy(latest.power) &&
+            (latest.power.level == DRINK_POWER_CRITICAL || latest.power.level == DRINK_POWER_CUTOFF)) {
+            set_static_text(view->message, "请充电");
+            set_power_color(view->message, COLOR_CRITICAL_VOLTAGE);
+        } else {
+            set_static_text(view->message, "轻触展开");
+            set_power_color(view->message, COLOR_PRIMARY);
+        }
+        break;
     case DRINK_UI_CONTROLS:
         update_today();
         break;
@@ -2021,7 +2075,7 @@ static void update_backlight(void)
     }
     if (drink_power_economy(latest.power) &&
         (visible == DRINK_UI_HOME || (visible == DRINK_UI_REMINDER && !latest.drink.bright))) {
-        target = latest.power.level == DRINK_POWER_CRITICAL ? 15 : 25;
+        target = latest.power.level == DRINK_POWER_LOW ? 25 : 15;
     }
     if (target == LCD_Backlight) return;
     LCD_Backlight = (uint8_t)target;
@@ -2104,7 +2158,7 @@ void drink_ui_task(void *arg)
         update_backlight();
         if (page_changed || has_snapshot || now_ms >= next_text) {
             update_text(now_ms);
-            next_text = now_ms + 200;
+            next_text = now_ms + DRINK_POWER_SAMPLE_MS;
         }
         if (page_changed || now_ms >= next_frame) {
             bool needs_feedback_refresh = animate(now_ms);

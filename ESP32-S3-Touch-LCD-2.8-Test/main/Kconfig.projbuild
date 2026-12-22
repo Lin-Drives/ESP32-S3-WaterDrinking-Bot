@@ -46,11 +46,12 @@ menu "Water reminder"
             terminal voltage on the target board after ADC eFuse calibration.
 
     config GUDU_POWER_KEY_SHUTDOWN
-        bool "Enable experimental power-key battery latch release"
+        bool "Enable power-key battery latch release"
         default n
         help
-            Enable only for supervised board validation. A long press followed
-            by release requests a durable timer checkpoint before releasing
-            the battery latch. USB may keep the board running. The battery
-            voltage monitor never requests a cut or blocks a storage write.
+            A long press followed by release requests a durable timer
+            checkpoint before releasing the battery latch. On battery power
+            the board then turns off. USB may keep the board running, in
+            which case the latch is restored. Second undervoltage at 2.8 V
+            can still release the latch without this option.
 endmenu

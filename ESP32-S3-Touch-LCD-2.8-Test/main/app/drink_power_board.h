@@ -37,8 +37,8 @@ void drink_power_adc_init(void);
 drink_power_measurement_t drink_power_board_measure(void);
 
 /**
- * @brief Check whether this test build may release the battery latch and has configured its GPIOs.
- * @return True only when explicitly enabled and GPIO initialization succeeded.
+ * @brief Check whether power-key shutdown may release the battery latch.
+ * @return True when the option is enabled and GPIO initialization succeeded.
  */
 bool drink_power_board_shutdown_enabled(void);
 
@@ -48,6 +48,13 @@ bool drink_power_board_shutdown_enabled(void);
  * @note The caller must reassert the latch if the MCU remains powered.
  */
 bool drink_power_board_release(void);
+
+/**
+ * @brief Drop the battery latch for a qualified second-undervoltage cutoff.
+ * @return True if the latch was driven low. False leaves the latch asserted.
+ * @note Independent of the power-key shutdown option.
+ */
+bool drink_power_board_cut(void);
 
 /** @brief Reassert battery hold when another supply kept the MCU running. */
 void drink_power_board_restore(void);
