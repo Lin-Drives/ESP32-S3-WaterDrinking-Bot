@@ -47,7 +47,7 @@ menu "Water reminder"
 
     config GUDU_POWER_KEY_SHUTDOWN
         bool "Enable power-key battery latch release"
-        default n
+        default y
         help
             A long press followed by release requests a durable timer
             checkpoint before releasing the battery latch. On battery power
