@@ -47,6 +47,7 @@
 [confirm-notes]: docs/调试记录/016_M34确认与断电恢复.md
 [intake-notes]: docs/调试记录/017_M35每日目标与单次量.md
 [history-notes]: docs/调试记录/021_M36七日统计与水量修正.md
+[power-notes]: docs/调试记录/022_M41主供电电池监测.md
 [montserrat]: third_party/montserrat/LICENSE
 [font-awesome]: third_party/font-awesome/LICENSE
 [font-awesome-ofl]: third_party/font-awesome/OFL-1.1.txt
