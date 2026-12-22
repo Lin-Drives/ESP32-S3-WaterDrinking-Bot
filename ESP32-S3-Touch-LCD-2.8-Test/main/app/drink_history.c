@@ -1,5 +1,5 @@
 /** @file
- * @brief Version-one snapshot and bounded mutation journal for drink history.
+ * @brief Versioned history checkpoints and a bounded mutation journal.
  */
 #include "drink_history.h"
 
@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HISTORY_FORMAT UINT32_C(0x44524801)
+#define HISTORY_FORMAT_V1 UINT32_C(0x44524801)
+#define HISTORY_FORMAT_V2 UINT32_C(0x44524802)
 #define HISTORY_FORMAT_MASK UINT32_C(0xffffff00)
+#define SNAPSHOT_V1_MAX_PENDING 16U
 
 typedef struct {
     uint64_t boot;
@@ -35,14 +37,62 @@ typedef struct {
     uint64_t revision;
     uint64_t boot;
     uint32_t sequence;
+    uint16_t cutoff;
+    uint8_t pending_count;
+    day_t days[DRINK_RECORD_RECENT_DAYS];
+    entry_t pending[DRINK_HISTORY_MAX_PENDING];
+} snapshot_t;
+
+typedef struct {
+    uint64_t revision;
+    uint64_t boot;
+    uint32_t sequence;
     uint32_t format;
     uint32_t crc;
     uint16_t cutoff;
     uint8_t pending_count;
     uint8_t reserved;
+} snapshot_header_t;
+
+typedef struct {
+    snapshot_header_t header;
     day_t days[DRINK_RECORD_RECENT_DAYS];
-    entry_t pending[DRINK_HISTORY_MAX_PENDING];
-} snapshot_t;
+    entry_t pending[SNAPSHOT_V1_MAX_PENDING];
+} snapshot_v1_t;
+
+typedef struct __attribute__((packed)) {
+    uint64_t boot;
+    int64_t stamp_ms;
+    uint32_t sequence;
+    uint16_t amount;
+    uint8_t source;
+} stored_event_t;
+
+typedef struct __attribute__((packed)) {
+    stored_event_t event;
+    uint32_t second_of_day;
+    uint8_t date_status;
+} stored_detail_t;
+
+typedef struct __attribute__((packed)) {
+    uint64_t total_ml;
+    uint32_t count;
+    uint32_t measured;
+    uint16_t date;
+    uint8_t detail_count;
+    stored_detail_t details[DRINK_HISTORY_DETAILS_PER_DAY];
+} stored_day_t;
+
+typedef struct __attribute__((packed)) {
+    snapshot_header_t header;
+    stored_day_t days[DRINK_RECORD_RECENT_DAYS];
+    stored_event_t pending[DRINK_HISTORY_MAX_PENDING];
+} snapshot_v2_t;
+
+typedef union {
+    snapshot_v1_t v1;
+    snapshot_v2_t v2;
+} snapshot_buffer_t;
 
 typedef enum {
     CHANGE_BOOT = 1,
@@ -62,12 +112,16 @@ typedef struct {
     uint8_t reserved[5];
 } change_t;
 
-/* Version one stores explicit, padding-free, little-endian fields. */
+/* Storage records use fixed, little-endian fields. The journal retains its v1 layout. */
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "history requires little-endian fields");
 _Static_assert(sizeof(entry_t) == 32 && offsetof(entry_t, reserved) == 28, "invalid entry layout");
 _Static_assert(sizeof(day_t) == 408 && offsetof(day_t, details) == 24, "invalid day layout");
-_Static_assert(sizeof(snapshot_t) == DRINK_HISTORY_SNAPSHOT_BYTES && offsetof(snapshot_t, days) == 32,
-               "invalid snapshot layout");
+_Static_assert(sizeof(snapshot_header_t) == 32 && offsetof(snapshot_header_t, crc) == 24,
+               "invalid snapshot header layout");
+_Static_assert(sizeof(snapshot_v1_t) == 3400 && offsetof(snapshot_v1_t, days) == 32,
+               "invalid v1 snapshot layout");
+_Static_assert(sizeof(snapshot_v2_t) == DRINK_HISTORY_SNAPSHOT_BYTES && offsetof(snapshot_v2_t, days) == 32,
+               "invalid v2 snapshot layout");
 _Static_assert(sizeof(change_t) == DRINK_HISTORY_DELTA_BYTES && offsetof(change_t, kind) == 50,
                "invalid journal layout");
 
@@ -103,14 +157,15 @@ static uint32_t checksum(const void *record, size_t length, size_t crc_offset)
 }
 
 /**
- * @brief Check whether a record uses the supported representation.
+ * @brief Check whether a record uses the expected representation.
  * @param[in] format Stored magic and version.
+ * @param[in] expected Magic and version for the record's layout.
  * @return Success, an unknown version, or corruption.
  */
-static drink_history_result_t format_status(uint32_t format)
+static drink_history_result_t format_status(uint32_t format, uint32_t expected)
 {
-    if (format == HISTORY_FORMAT) return DRINK_HISTORY_OK;
-    return (format & HISTORY_FORMAT_MASK) == (HISTORY_FORMAT & HISTORY_FORMAT_MASK)
+    if (format == expected) return DRINK_HISTORY_OK;
+    return (format & HISTORY_FORMAT_MASK) == (expected & HISTORY_FORMAT_MASK)
         ? DRINK_HISTORY_VERSION : DRINK_HISTORY_CORRUPT;
 }
 
@@ -351,6 +406,117 @@ static bool valid_snapshot(const snapshot_t *state)
 }
 
 /**
+ * @brief Recover the revision, boot watermark and retention metadata shared by both formats.
+ * @param[out] state Working snapshot.
+ * @param[in] header Validated checkpoint header.
+ */
+static void unpack_header(snapshot_t *state, snapshot_header_t header)
+{
+    state->revision = header.revision;
+    state->boot = header.boot;
+    state->sequence = header.sequence;
+    state->cutoff = header.cutoff;
+    state->pending_count = header.pending_count;
+}
+
+/**
+ * @brief Restore shared confirmation fields from a compact snapshot record.
+ * @param[in] event Encoded confirmation provenance and amount.
+ * @return Working entry initialized with its pending date attribution.
+ */
+static entry_t unpack_event(stored_event_t event)
+{
+    return (entry_t){
+        .boot = event.boot,
+        .stamp_ms = event.stamp_ms,
+        .sequence = event.sequence,
+        .amount = event.amount,
+        .source = event.source,
+        .date_status = DRINK_RECORD_DATE_PENDING,
+    };
+}
+
+/**
+ * @brief Decode the complete compact checkpoint ahead of logical validation.
+ * @param[out] state Working snapshot.
+ * @param[in] stored Compact checkpoint with a verified version and CRC.
+ */
+static void unpack_snapshot(snapshot_t *state, const snapshot_v2_t *stored)
+{
+    unpack_header(state, stored->header);
+    for (size_t i = 0; i < DRINK_RECORD_RECENT_DAYS; ++i) {
+        const stored_day_t *encoded = &stored->days[i];
+        day_t *day = &state->days[i];
+        day->total_ml = encoded->total_ml;
+        day->count = encoded->count;
+        day->measured = encoded->measured;
+        day->date = encoded->date;
+        day->detail_count = encoded->detail_count;
+        for (size_t j = 0; j < DRINK_HISTORY_DETAILS_PER_DAY; ++j) {
+            const stored_detail_t *detail = &encoded->details[j];
+            day->details[j] = unpack_event(detail->event);
+            day->details[j].second_of_day = detail->second_of_day;
+            day->details[j].date_status = detail->date_status;
+        }
+    }
+    for (size_t i = 0; i < DRINK_HISTORY_MAX_PENDING; ++i) {
+        state->pending[i] = unpack_event(stored->pending[i]);
+    }
+}
+
+/**
+ * @brief Check the on-flash version and verify the entire encoded checkpoint.
+ * @param[in] header Checkpoint header.
+ * @param[in] record Full on-flash value.
+ * @param[in] size Exact size of the value.
+ * @param[in] expected Format corresponding to the size read.
+ * @return Success, an unknown format version, or corruption.
+ */
+static drink_history_result_t verify_snapshot(snapshot_header_t header, const void *record,
+                                               size_t size, uint32_t expected)
+{
+    drink_history_result_t result = format_status(header.format, expected);
+    if (result != DRINK_HISTORY_OK) return result;
+    return header.crc == checksum(record, size, offsetof(snapshot_header_t, crc)) ?
+           DRINK_HISTORY_OK : DRINK_HISTORY_CORRUPT;
+}
+
+/**
+ * @brief Load the compact checkpoint or its backward-compatible predecessor from the base key.
+ * @param[in] backend Backend supporting exact-sized reads.
+ * @param[out] state Zero-initialized working snapshot.
+ * @return Success, no base key, or a specific recovery error.
+ */
+static drink_history_result_t read_snapshot(const drink_history_backend_t *backend, snapshot_t *state)
+{
+    snapshot_buffer_t *stored = malloc(sizeof(*stored));
+    if (stored == NULL) return DRINK_HISTORY_NO_MEMORY;
+
+    drink_history_result_t result = backend->read(backend->context, 0, &stored->v2, sizeof(stored->v2));
+    if (result == DRINK_HISTORY_OK) {
+        result = verify_snapshot(stored->v2.header, &stored->v2, sizeof(stored->v2), HISTORY_FORMAT_V2);
+        if (result == DRINK_HISTORY_OK) unpack_snapshot(state, &stored->v2);
+    } else if (result == DRINK_HISTORY_CORRUPT) {
+        result = backend->read(backend->context, 0, &stored->v1, sizeof(stored->v1));
+        if (result == DRINK_HISTORY_NOT_FOUND) result = DRINK_HISTORY_CORRUPT;
+        if (result == DRINK_HISTORY_OK) {
+            result = verify_snapshot(stored->v1.header, &stored->v1, sizeof(stored->v1), HISTORY_FORMAT_V1);
+            if (result == DRINK_HISTORY_OK && stored->v1.header.pending_count > SNAPSHOT_V1_MAX_PENDING) {
+                result = DRINK_HISTORY_CORRUPT;
+            }
+            if (result == DRINK_HISTORY_OK) {
+                unpack_header(state, stored->v1.header);
+                memcpy(state->days, stored->v1.days, sizeof(stored->v1.days));
+                memcpy(state->pending, stored->v1.pending, sizeof(stored->v1.pending));
+            }
+        }
+    }
+    free(stored);
+    if (result == DRINK_HISTORY_OK && !valid_snapshot(state)) return DRINK_HISTORY_CORRUPT;
+    return result;
+}
+
+/**
  * @brief Load the baseline and replay journal keys while checking for holes and acknowledged loss.
  * @param[in,out] history Zeroed recovered state with its backend installed.
  * @return Success, read error, unknown version, or corruption.
@@ -359,18 +525,9 @@ static drink_history_result_t recover(drink_history_t *history)
 {
     drink_history_backend_t *backend = &history->backend;
     snapshot_t *state = &history->state;
-    drink_history_result_t result = backend->read(backend->context, 0, state, sizeof(*state));
-    if (result == DRINK_HISTORY_OK) {
-        result = format_status(state->format);
-        if (result != DRINK_HISTORY_OK) return result;
-        if (state->crc != checksum(state, sizeof(*state), offsetof(snapshot_t, crc)) ||
-            !valid_snapshot(state)) return DRINK_HISTORY_CORRUPT;
-        history->base_exists = true;
-    } else if (result == DRINK_HISTORY_NOT_FOUND) {
-        memset(state, 0, sizeof(*state));
-    } else {
-        return result;
-    }
+    drink_history_result_t result = read_snapshot(backend, state);
+    if (result != DRINK_HISTORY_OK && result != DRINK_HISTORY_NOT_FOUND) return result;
+    history->base_exists = result == DRINK_HISTORY_OK;
 
     history->checkpoint = state->revision;
     unsigned first = delta_key(state->revision + 1);
@@ -380,7 +537,7 @@ static drink_history_result_t recover(drink_history_t *history)
         result = backend->read(backend->context, key, &change, sizeof(change));
         if (result == DRINK_HISTORY_NOT_FOUND) continue;
         if (result != DRINK_HISTORY_OK) return result;
-        result = format_status(change.format);
+        result = format_status(change.format, HISTORY_FORMAT_V1);
         if (result != DRINK_HISTORY_OK) return result;
         if (!history->base_exists || !change.revision || delta_key(change.revision) != key ||
             change.crc != checksum(&change, sizeof(change), offsetof(change_t, crc))) return DRINK_HISTORY_CORRUPT;
@@ -458,6 +615,67 @@ static drink_history_result_t write_key(drink_history_t *history, unsigned key, 
 }
 
 /**
+ * @brief Pack all fields shared by retained dated and undated confirmations.
+ * @param[in] entry Working entry.
+ * @return Compact confirmation provenance and amount.
+ */
+static stored_event_t pack_event(const entry_t *entry)
+{
+    return (stored_event_t){
+        .boot = entry->boot,
+        .stamp_ms = entry->stamp_ms,
+        .sequence = entry->sequence,
+        .amount = entry->amount,
+        .source = entry->source,
+    };
+}
+
+/**
+ * @brief Write an atomic v2 checkpoint before a covered journal slot is reused.
+ * @param[in,out] history Open state with a sealed revision.
+ * @return Success, allocation failure or a storage failure requiring reopening.
+ */
+static drink_history_result_t write_snapshot(drink_history_t *history)
+{
+    snapshot_v2_t *stored = calloc(1, sizeof(*stored));
+    if (stored == NULL) return DRINK_HISTORY_NO_MEMORY;
+
+    const snapshot_t *state = &history->state;
+    stored->header = (snapshot_header_t){
+        .revision = state->revision,
+        .boot = state->boot,
+        .sequence = state->sequence,
+        .format = HISTORY_FORMAT_V2,
+        .cutoff = state->cutoff,
+        .pending_count = state->pending_count,
+    };
+    for (size_t i = 0; i < DRINK_RECORD_RECENT_DAYS; ++i) {
+        const day_t *day = &state->days[i];
+        stored_day_t *encoded = &stored->days[i];
+        encoded->total_ml = day->total_ml;
+        encoded->count = day->count;
+        encoded->measured = day->measured;
+        encoded->date = day->date;
+        encoded->detail_count = day->detail_count;
+        for (size_t j = 0; j < day->detail_count; ++j) {
+            const entry_t *detail = &day->details[j];
+            encoded->details[j] = (stored_detail_t){
+                .event = pack_event(detail),
+                .second_of_day = detail->second_of_day,
+                .date_status = detail->date_status,
+            };
+        }
+    }
+    for (size_t i = 0; i < state->pending_count; ++i) {
+        stored->pending[i] = pack_event(&state->pending[i]);
+    }
+    stored->header.crc = checksum(stored, sizeof(*stored), offsetof(snapshot_header_t, crc));
+    drink_history_result_t result = write_key(history, 0, stored, sizeof(*stored));
+    free(stored);
+    return result;
+}
+
+/**
  * @brief Publish an independent witness of the latest committed journal revision.
  * @param[in,out] history Open state.
  * @return Success or a storage failure.
@@ -486,9 +704,7 @@ static drink_history_result_t commit_change(drink_history_t *history, change_t *
         if (result != DRINK_HISTORY_OK) return result;
     }
     if (!history->base_exists || state->revision - history->checkpoint == DRINK_HISTORY_DELTA_SLOTS) {
-        state->format = HISTORY_FORMAT;
-        state->crc = checksum(state, sizeof(*state), offsetof(snapshot_t, crc));
-        drink_history_result_t result = write_key(history, 0, state, sizeof(*state));
+        drink_history_result_t result = write_snapshot(history);
         if (result != DRINK_HISTORY_OK) return result;
         history->checkpoint = state->revision;
         history->base_exists = true;
@@ -497,7 +713,7 @@ static drink_history_result_t commit_change(drink_history_t *history, change_t *
     change->revision = state->revision + 1;
     drink_history_result_t result = apply(state, change);
     if (result != DRINK_HISTORY_OK) return result;
-    change->format = HISTORY_FORMAT;
+    change->format = HISTORY_FORMAT_V1;
     change->crc = checksum(change, sizeof(*change), offsetof(change_t, crc));
     result = write_key(history, delta_key(change->revision), change, sizeof(*change));
     return result == DRINK_HISTORY_OK ? seal(history) : result;
@@ -663,6 +879,9 @@ static drink_history_result_t append(drink_history_t *history, const drink_histo
     if (event->when.status != DRINK_RECORD_DATE_PENDING &&
         (event->when.status != DRINK_RECORD_DATE_OBSERVED ||
          !drink_datetime_valid(event->when.local))) return DRINK_HISTORY_INVALID;
+    if (event->when.monotonic_ms < 0) return DRINK_HISTORY_INVALID;
+    if (event->when.status == DRINK_RECORD_DATE_PENDING &&
+        state->pending_count == DRINK_HISTORY_MAX_PENDING) return DRINK_HISTORY_FULL;
 
     change_t change = {
         .kind = CHANGE_APPEND,

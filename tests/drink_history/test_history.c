@@ -6,16 +6,19 @@
 #include <string.h>
 
 #include "drink_history.h"
+#include "history_v1_fixture.h"
 
 #define KEY_COUNT (DRINK_HISTORY_WITNESS_KEY + 1)
 #define ENTRIES_USABLE 630U
 #define BASELINE_ENTRIES 176U
+#define RESERVED_ENTRIES 48U
+#define DATA_ENTRIES_PER_CHUNK 125U
 #define OLD_SETTINGS UINT32_C(0xd701020f)
 #define OLD_TIMER UINT64_C(0xd8010f0000029b00)
 
 typedef struct {
     size_t size;
-    uint8_t bytes[3400];
+    uint8_t bytes[DRINK_HISTORY_SNAPSHOT_BYTES];
 } value_t;
 
 typedef struct {
@@ -33,6 +36,20 @@ static simulated_nvs_t flash;
 static simulated_nvs_t saved;
 
 /**
+ * @brief Count the entry cost of a scalar or a blob packed into NVS pages.
+ * @param[in] key Logical history key.
+ * @param[in] bytes Stored value size.
+ * @return Entry count including the blob index and at least one header per chunk.
+ */
+static size_t value_entries(unsigned key, size_t bytes)
+{
+    if (key == DRINK_HISTORY_WITNESS_KEY) return 1;
+    size_t data = (bytes + 31) / 32;
+    size_t chunks = (data + DATA_ENTRIES_PER_CHUNK - 1) / DATA_ENTRIES_PER_CHUNK;
+    return data + chunks + 1;
+}
+
+/**
  * @brief Return occupied entries including index/header overhead and legacy data.
  * @param[in] storage Isolated flash model.
  * @return Occupied entry count.
@@ -43,7 +60,7 @@ static size_t occupied(const simulated_nvs_t *storage)
     for (unsigned i = 0; i < KEY_COUNT; ++i) {
         size_t bytes = storage->values[i].size;
         if (bytes == 0) continue;
-        entries += i == DRINK_HISTORY_WITNESS_KEY ? 1 : (bytes + 31) / 32 + 2;
+        entries += value_entries(i, bytes);
     }
     return entries;
 }
@@ -79,7 +96,7 @@ static drink_history_result_t write_value(void *context, unsigned key, const voi
     simulated_nvs_t *storage = context;
     value_t *value = &storage->values[key];
     assert(size <= sizeof(value->bytes));
-    size_t required = occupied(storage) + (key == DRINK_HISTORY_WITNESS_KEY ? 1 : (size + 31) / 32 + 2);
+    size_t required = occupied(storage) + value_entries(key, size);
     if (required > storage->capacity) return DRINK_HISTORY_FULL;
     if (required > storage->peak) storage->peak = required;
     bool fail = ++storage->writes == storage->fail_write;
@@ -208,6 +225,12 @@ static void capacity_and_rotation(void)
     expect_day(history, 7, 144, 71, 14200, 12);
     assert(drink_history_correct(history, last.id, 275) == DRINK_HISTORY_OK);
 
+    /* Exercise snapshot replacement while all daily buckets and pending slots are occupied. */
+    for (unsigned i = 0; i < DRINK_HISTORY_MAX_PENDING; ++i) {
+        drink_history_event_t pending = next_event(history, 0, INT64_C(604699000) + i * 1000, 175);
+        assert(drink_history_append(history, &pending) == DRINK_HISTORY_OK);
+    }
+
     drink_history_event_t eighth = next_event(history, 8, INT64_C(604800000), 300);
     assert(drink_history_append(history, &eighth) == DRINK_HISTORY_FULL);
     expect_day(history, 1, 144, 72, 14400, 12);
@@ -229,6 +252,7 @@ static void capacity_and_rotation(void)
     assert(drink_history_begin_boot(history, &boot) == DRINK_HISTORY_OK && boot == 2);
     assert(drink_history_append(history, &first) == DRINK_HISTORY_STALE);
     assert(flash.legacy_settings == OLD_SETTINGS && flash.legacy_timer == OLD_TIMER - 1439);
+    assert(flash.peak + RESERVED_ENTRIES <= ENTRIES_USABLE);
     printf("capacity model: live=%zu peak=%zu / %u entries\n", occupied(&flash), flash.peak, ENTRIES_USABLE);
     drink_history_close(history);
 }
@@ -276,26 +300,42 @@ static void pending_and_boots(void)
         if (i == 1) first = event;
         assert(drink_history_append(history, &event) == DRINK_HISTORY_OK);
     }
-    drink_history_event_t overflow = next_event(history, 0, 20000, 0);
+    int64_t after_last_ms = (DRINK_HISTORY_MAX_PENDING + 1) * 1000;
+    drink_history_event_t overflow = next_event(history, 0, after_last_ms, 0);
+    unsigned writes = flash.writes;
     assert(drink_history_append(history, &overflow) == DRINK_HISTORY_FULL);
+    assert(flash.writes == writes);
     assert(drink_history_correct(history, first.id, 70) == DRINK_HISTORY_OK);
 
     drink_record_date_anchor_t anchor = {0};
     drink_clock_reading_t reading = reading_at(4);
-    assert(drink_record_date_latch_anchor(&anchor, boot, 20000, &reading));
+    assert(drink_record_date_latch_anchor(&anchor, boot, after_last_ms + 1000, &reading));
     assert(drink_history_resolve(history, first.id, &anchor) == DRINK_HISTORY_OK);
     assert(drink_history_resolve(history, first.id, &anchor) == DRINK_HISTORY_DUPLICATE);
     expect_day(history, 4, 1, 1, 70, 1);
     assert(drink_history_append(history, &overflow) == DRINK_HISTORY_OK);
+
+    /* Also follow the same-boot path to an empty queue and verify its daily totals. */
+    saved = flash;
+    drink_history_event_t pending;
+    for (unsigned i = 0; i < DRINK_HISTORY_MAX_PENDING; ++i) {
+        assert(drink_history_pending(history, 0, &pending) == DRINK_HISTORY_OK);
+        assert(drink_history_resolve(history, pending.id, &anchor) == DRINK_HISTORY_OK);
+    }
+    assert(drink_history_pending(history, 0, &pending) == DRINK_HISTORY_NOT_FOUND);
+    expect_day(history, 4, DRINK_HISTORY_MAX_PENDING + 1, DRINK_HISTORY_MAX_PENDING,
+               70 + (DRINK_HISTORY_MAX_PENDING - 1) * 40, DRINK_HISTORY_DETAILS_PER_DAY);
+    drink_history_event_t new_pending = next_event(history, 0, after_last_ms + 2000, 0);
+    assert(drink_history_append(history, &new_pending) == DRINK_HISTORY_OK);
     drink_history_close(history);
 
+    flash = saved;
     history = open_history();
     assert(drink_history_replay(history, &overflow) == DRINK_HISTORY_DUPLICATE);
     assert(drink_history_begin_boot(history, &boot) == DRINK_HISTORY_OK && boot == 2);
-    drink_history_event_t pending;
     assert(drink_history_pending(history, 0, &pending) == DRINK_HISTORY_OK);
-    assert(pending.id.boot == 1 && pending.when.monotonic_ms == 20000 && pending.amount_ml == 0);
-    assert(drink_history_pending(history, 16, &pending) == DRINK_HISTORY_NOT_FOUND);
+    assert(pending.id.boot == 1 && pending.when.monotonic_ms == after_last_ms && pending.amount_ml == 0);
+    assert(drink_history_pending(history, DRINK_HISTORY_MAX_PENDING, &pending) == DRINK_HISTORY_NOT_FOUND);
     assert(drink_history_resolve(history, overflow.id, &anchor) == DRINK_HISTORY_INVALID);
     drink_history_event_t event = next_event(history, 3, 1000, 180);
     assert(event.id.boot == 2 && event.id.sequence == 1 && drink_history_append(history, &event) == DRINK_HISTORY_OK);
@@ -315,6 +355,123 @@ static void pending_and_boots(void)
     history = open_history();
     assert(drink_history_pending(history, 0, &pending) == DRINK_HISTORY_OK && pending.id.boot == 1);
     expect_day(history, 4, 1, 1, 70, 1);
+    drink_history_close(history);
+}
+
+/**
+ * @brief Check old dated and pending records after loading either snapshot format.
+ * @param[in] history Open state.
+ * @param[in] newer_pending Count of new records preceding the old pending records.
+ */
+static void expect_legacy_records(const drink_history_t *history, unsigned newer_pending)
+{
+    for (unsigned day = 1; day <= 7; ++day) {
+        drink_history_day_t summary;
+        unsigned expected_count = day == 7 ? 2 : 1;
+        unsigned expected_ml = 100 + day + (day == 7 ? 350 : 0);
+        assert(drink_history_day(history, reading_at(day).local.date, &summary) == DRINK_HISTORY_OK);
+        assert(summary.count == expected_count && summary.measured_count == expected_count &&
+               summary.total_ml == expected_ml && summary.detail_count == expected_count);
+    }
+    drink_history_day_t expired;
+    assert(drink_history_day(history, (drink_local_date_t){2026, 11, 30}, &expired) == DRINK_HISTORY_EXPIRED);
+    drink_history_event_t event;
+    assert(drink_history_detail(history, reading_at(7).local.date, 0, &event) == DRINK_HISTORY_OK);
+    assert(event.id.boot == 1 && event.id.sequence == 24 && event.amount_ml == 350 &&
+           event.source == DRINK_HISTORY_REMINDER && event.when.status == DRINK_RECORD_DATE_OBSERVED &&
+           event.when.monotonic_ms == INT64_C(4294984296) && event.when.local.hour == 12 &&
+           event.when.local.minute == 34 && event.when.local.second == 56);
+
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned original = 16 - i;
+        uint16_t amount = 200 + original;
+        if (original == 1) amount = 406;
+        if (original == 5) amount = 0;
+        if (original == 16) amount = 725;
+        drink_history_source_t source = original % 2 ? DRINK_HISTORY_EARLY : DRINK_HISTORY_REMINDER;
+        assert(drink_history_pending(history, newer_pending + i, &event) == DRINK_HISTORY_OK);
+        assert(event.id.boot == 1 && event.id.sequence == 7 + original && event.when.boot_id == 1 &&
+               event.when.monotonic_ms == INT64_C(4294967296) + original * 1000 &&
+               event.when.status == DRINK_RECORD_DATE_PENDING && event.amount_ml == amount && event.source == source);
+    }
+    assert(drink_history_pending(history, newer_pending + 16, &event) == DRINK_HISTORY_NOT_FOUND);
+}
+
+/**
+ * @brief Recover an image produced by V1 and append through V2 checkpoint replacements.
+ */
+static void legacy_snapshot_upgrade(void)
+{
+    reset();
+    flash.values[0].size = sizeof(HISTORY_V1_BASE);
+    memcpy(flash.values[0].bytes, HISTORY_V1_BASE, sizeof(HISTORY_V1_BASE));
+    flash.values[1].size = sizeof(HISTORY_V1_DELTA_01);
+    memcpy(flash.values[1].bytes, HISTORY_V1_DELTA_01, sizeof(HISTORY_V1_DELTA_01));
+    flash.values[2].size = sizeof(HISTORY_V1_DELTA_02);
+    memcpy(flash.values[2].bytes, HISTORY_V1_DELTA_02, sizeof(HISTORY_V1_DELTA_02));
+    uint64_t witness = 34;
+    flash.values[DRINK_HISTORY_WITNESS_KEY].size = sizeof(witness);
+    memcpy(flash.values[DRINK_HISTORY_WITNESS_KEY].bytes, &witness, sizeof(witness));
+
+    flash.values[0].bytes[1000] ^= 1;
+    expect_open_failure(DRINK_HISTORY_CORRUPT);
+    flash.values[0].bytes[1000] ^= 1;
+    drink_history_t *history = open_history();
+    assert(flash.writes == 0);
+    expect_legacy_records(history, 0);
+    drink_history_id_t watermark;
+    assert(drink_history_watermark(history, &watermark) == DRINK_HISTORY_OK);
+    assert(watermark.boot == 1 && watermark.sequence == 24);
+
+    uint64_t boot;
+    assert(drink_history_begin_boot(history, &boot) == DRINK_HISTORY_OK && boot == 2);
+    const unsigned pre_checkpoint = 13; /* Revision 35 allocated boot 2. */
+    for (unsigned i = 1; i <= pre_checkpoint; ++i) {
+        drink_history_event_t event = next_event(history, 0, i * 1000, 250);
+        assert(drink_history_append(history, &event) == DRINK_HISTORY_OK);
+    }
+    drink_history_event_t at_checkpoint = next_event(history, 0, (pre_checkpoint + 1) * 1000, 250);
+    drink_history_close(history);
+    saved = flash;
+
+    /* The next mutation replaces the V1 base before publishing its own delta. */
+    for (unsigned published = 0; published <= 1; ++published) {
+        flash = saved;
+        flash.fail_write = flash.writes + 1;
+        flash.fail_after_publish = published != 0;
+        history = open_history();
+        assert(drink_history_replay(history, &at_checkpoint) == DRINK_HISTORY_IO);
+        drink_history_close(history);
+        size_t expected_size = published ? DRINK_HISTORY_SNAPSHOT_BYTES : sizeof(HISTORY_V1_BASE);
+        assert(flash.values[0].size == expected_size);
+
+        history = open_history();
+        expect_legacy_records(history, pre_checkpoint);
+        assert(drink_history_replay(history, &at_checkpoint) == DRINK_HISTORY_OK);
+        assert(drink_history_replay(history, &at_checkpoint) == DRINK_HISTORY_DUPLICATE);
+        drink_history_close(history);
+    }
+
+    history = open_history();
+    assert(drink_history_resume_boot(history, boot) == DRINK_HISTORY_OK);
+    const unsigned added = DRINK_HISTORY_MAX_PENDING - 16;
+    for (unsigned i = pre_checkpoint + 2; i <= added; ++i) {
+        drink_history_event_t event = next_event(history, 0, i * 1000, 250);
+        assert(drink_history_append(history, &event) == DRINK_HISTORY_OK);
+    }
+    assert(flash.values[0].size == DRINK_HISTORY_SNAPSHOT_BYTES);
+    assert(flash.values[0].size > sizeof(HISTORY_V1_BASE));
+    drink_history_close(history);
+
+    history = open_history();
+    for (unsigned i = 0; i < added; ++i) {
+        drink_history_event_t event;
+        unsigned original = added - i;
+        assert(drink_history_pending(history, i, &event) == DRINK_HISTORY_OK);
+        assert(event.id.boot == 2 && event.id.sequence == original && event.when.monotonic_ms == original * 1000 &&
+               event.when.status == DRINK_RECORD_DATE_PENDING && event.amount_ml == 250);
+    }
+    expect_legacy_records(history, added);
     drink_history_close(history);
 }
 
@@ -449,7 +606,7 @@ static void corruption(void)
     flash.values[0].bytes[1000] ^= 1;
     expect_open_failure(DRINK_HISTORY_CORRUPT);
     flash = saved;
-    flash.values[0].bytes[20] = 2; /* Version byte of the snapshot magic. */
+    flash.values[0].bytes[20] = 0x7f; /* An unsupported snapshot format version. */
     expect_open_failure(DRINK_HISTORY_VERSION);
     flash = saved;
     flash.values[2].size = 0;
@@ -473,6 +630,7 @@ int main(void)
 {
     capacity_and_rotation();
     pending_and_boots();
+    legacy_snapshot_upgrade();
     early_confirmation_limit();
     interruptions();
     boot_interruption();

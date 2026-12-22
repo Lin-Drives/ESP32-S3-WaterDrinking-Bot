@@ -22,7 +22,7 @@ static struct {
 
 typedef struct {
     size_t size;
-    uint8_t data[4096];
+    uint8_t data[DRINK_HISTORY_SNAPSHOT_BYTES];
 } history_slot_t;
 
 static history_slot_t history_slots[DRINK_HISTORY_WITNESS_KEY + 1];

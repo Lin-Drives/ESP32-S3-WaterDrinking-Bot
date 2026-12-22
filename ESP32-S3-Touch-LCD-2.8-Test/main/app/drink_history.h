@@ -10,10 +10,10 @@ extern "C" {
 #endif
 
 #define DRINK_HISTORY_DETAILS_PER_DAY 12
-#define DRINK_HISTORY_MAX_PENDING 16
+#define DRINK_HISTORY_MAX_PENDING 100
 #define DRINK_HISTORY_DELTA_SLOTS 16
 #define DRINK_HISTORY_WITNESS_KEY (DRINK_HISTORY_DELTA_SLOTS + 1)
-#define DRINK_HISTORY_SNAPSHOT_BYTES 3400U
+#define DRINK_HISTORY_SNAPSHOT_BYTES 4817U
 #define DRINK_HISTORY_DELTA_BYTES 56U
 
 typedef struct drink_history drink_history_t;
@@ -66,8 +66,9 @@ typedef struct {
 
 /**
  * @brief Recover the snapshot and replay complete mutations.
- * @param[in] backend Read exact sizes; return NOT_FOUND only when absent. Writes must atomically
- *                    replace a single key durably. Its context must outlive the opened history.
+ * @param[in] backend Read exact sizes; return NOT_FOUND only when absent and CORRUPT for a size
+ *                    mismatch. Writes must replace a single key atomically and durably. Its
+ *                    context must outlive the opened history.
  * @param[out] history Allocated state on success, NULL on failure.
  * @return Success or a specific read, corruption, version, or allocation failure.
  * @note Use from one owner task. Open is read-only.

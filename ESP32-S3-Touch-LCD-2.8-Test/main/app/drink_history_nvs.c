@@ -7,6 +7,7 @@
 
 #define HISTORY_NAMESPACE "drink_hist"
 #define NVS_ENTRY_BYTES 32U
+#define NVS_BLOB_PAGE_DATA_ENTRIES 125U
 #define SHARED_RESERVE_ENTRIES 32U
 #define ALLOCATION_MARGIN_ENTRIES 16U
 
@@ -80,13 +81,15 @@ static drink_history_result_t read_value(void *context, unsigned key, void *valu
 }
 
 /**
- * @brief Count the data entries in a blob before index and chunk headers.
+ * @brief Count blob data, chunk headers and the index using full pages.
  * @param[in] size Blob byte count.
- * @return Number of data entries.
+ * @return Entry budget before the allocation margin for partially occupied pages.
  */
-static size_t data_entries(size_t size)
+static size_t blob_entries(size_t size)
 {
-    return (size + NVS_ENTRY_BYTES - 1) / NVS_ENTRY_BYTES;
+    size_t data = (size + NVS_ENTRY_BYTES - 1) / NVS_ENTRY_BYTES;
+    size_t chunks = (data + NVS_BLOB_PAGE_DATA_ENTRIES - 1) / NVS_BLOB_PAGE_DATA_ENTRIES;
+    return data + chunks + 1;
 }
 
 /**
@@ -116,7 +119,7 @@ static drink_history_result_t write_value(void *context, unsigned key, const voi
 {
     const drink_history_nvs_t *config = context;
     if (key != DRINK_HISTORY_WITNESS_KEY) {
-        drink_history_result_t result = reserve_entries(config, data_entries(size));
+        drink_history_result_t result = reserve_entries(config, blob_entries(size));
         if (result != DRINK_HISTORY_OK) return result;
     }
 
@@ -153,8 +156,8 @@ drink_history_backend_t drink_history_nvs_backend(drink_history_nvs_t *config)
 drink_history_result_t drink_history_nvs_reserve_confirmation(const drink_history_nvs_t *config,
                                                              size_t intent_bytes, bool rotate)
 {
-    /* One chunk header and index per small blob, plus one witness entry for rotation. */
-    size_t entries = data_entries(DRINK_HISTORY_SNAPSHOT_BYTES) + data_entries(intent_bytes) + 2;
-    if (rotate) entries += data_entries(DRINK_HISTORY_DELTA_BYTES) + 3;
+    size_t journal_entries = blob_entries(DRINK_HISTORY_DELTA_BYTES) + 1; /* Delta and witness. */
+    size_t entries = blob_entries(DRINK_HISTORY_SNAPSHOT_BYTES) + blob_entries(intent_bytes) + journal_entries;
+    if (rotate) entries += journal_entries;
     return reserve_entries(config, entries);
 }
