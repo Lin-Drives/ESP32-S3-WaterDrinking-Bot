@@ -73,6 +73,9 @@ typedef struct {
     bool timeout;
     bool offer_clock;
     bool fail_clock_read;
+    bool set_history_fault;
+    bool persist_on_error;
+    write_kind_t history_fault;
     esp_err_t write_error;
     drink_datetime_t calendar;
     diag_event_t event;
@@ -472,6 +475,10 @@ int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
     if (step == timeline_length) longjmp(stop_task, 1);
     clock_us = timeline[step].seconds * INT64_C(1000000);
     flash.write_error = timeline[step].write_error;
+    if (timeline[step].set_history_fault) {
+        flash.fault = timeline[step].history_fault;
+        flash.persist_on_error = timeline[step].persist_on_error;
+    }
     clock_fixture.offer = timeline[step].offer_clock;
     clock_fixture.fail_read = timeline[step].fail_clock_read;
     if (drink_datetime_valid(timeline[step].calendar)) {
@@ -1160,7 +1167,7 @@ static void intake_events(void)
  * @param[in] steps Simulated arrivals and calendar changes.
  * @param[in] length Number of scripted steps.
  */
-static void run_intake_timeline(const scripted_step_t *steps, size_t length)
+static void run_app_timeline(const scripted_step_t *steps, size_t length)
 {
     timeline = steps;
     timeline_length = length;
@@ -1220,7 +1227,7 @@ static void app_combined_intake_and_recovery(void)
     clock_fixture.trusted = true;
     clock_fixture.value = (drink_datetime_t){ { 2026, 12, 21 }, 11, 0, 0 };
 
-    run_intake_timeline(first_drink, sizeof(first_drink) / sizeof(first_drink[0]));
+    run_app_timeline(first_drink, sizeof(first_drink) / sizeof(first_drink[0]));
     assert(snapshots[1].today.goal_ml == 4000 && snapshots[1].today.count == 0);
     assert(snapshots[3].record_status == DIAG_RECORD_WAITING && !snapshots[3].has_confirm_result);
     assert(snapshots[6].confirm_result == DRINK_FSM_OK && snapshots[6].confirm_sequence == 2);
@@ -1230,7 +1237,7 @@ static void app_combined_intake_and_recovery(void)
     assert(snapshots[7].drink.next_reminder_ms == snapshots[6].drink.next_reminder_ms);
 
     flash.fault = ERASE_INTENT;
-    run_intake_timeline(interrupted_drink, sizeof(interrupted_drink) / sizeof(interrupted_drink[0]));
+    run_app_timeline(interrupted_drink, sizeof(interrupted_drink) / sizeof(interrupted_drink[0]));
     assert(snapshots[2].intake_load_result == DRINK_INTAKE_LOADED && snapshots[2].intake.amount_ml == 500);
     assert(snapshots[3].intake_save_result == DRINK_INTAKE_WRITE_UNAVAILABLE && flash.intake_writes == 2);
     assert(snapshots[4].record_status == DIAG_RECORD_WAITING && !snapshots[4].has_confirm_result);
@@ -1247,7 +1254,7 @@ static void app_combined_intake_and_recovery(void)
     drink_clock_reading_t reading = { true, clock_fixture.value };
     assert(drink_intake_save(&intake, (drink_intake_settings_t){4000, 2000}, &reading, false) == DRINK_INTAKE_SAVED);
 
-    run_intake_timeline(replay_and_progress, sizeof(replay_and_progress) / sizeof(replay_and_progress[0]));
+    run_app_timeline(replay_and_progress, sizeof(replay_and_progress) / sizeof(replay_and_progress[0]));
     assert(snapshots[0].intake.amount_ml == 2000 && snapshots[0].record_status == DIAG_RECORD_RECOVERING);
     assert(!snapshots[3].has_confirm_result && snapshots[3].drink.confirmed_count == 0);
     assert(snapshots[3].today.count == 2 && snapshots[3].today.measured_count == 2);
@@ -1266,7 +1273,7 @@ static void app_combined_intake_and_recovery(void)
     assert(snapshots[23].drink.next_reminder_ms == snapshots[14].drink.next_reminder_ms);
 
     clock_fixture.fail_read = false;
-    run_intake_timeline(NULL, 0);
+    run_app_timeline(NULL, 0);
     assert(snapshots[0].intake_load_result == DRINK_INTAKE_LOADED);
     assert(snapshots[0].intake.goal_ml == 4000 && snapshots[0].intake.amount_ml == 2000);
     assert(snapshots[0].drink.confirmed_count == 0 && snapshots[0].drink.next_reminder_ms == 3591000);
@@ -1283,6 +1290,95 @@ static void app_combined_intake_and_recovery(void)
         assert(detail.amount_ml == expected[i]);
     }
     drink_confirmation_reopen(&confirmation);
+}
+
+/** @brief Verify paged history, stable correction identity, and storage recovery through the App. */
+static void app_history_pages_and_corrections(void)
+{
+    drink_confirmation_t confirmation;
+    drink_timer_store_t timer;
+    start_confirmation(&confirmation, &timer);
+    drink_clock_reading_t reading = { .valid = true, .local = { {2024, 2, 29}, 10, 0, 0 } };
+    drink_history_id_t newest;
+    for (unsigned i = 0; i < 15; ++i) {
+        reading.local.minute = (uint8_t)i;
+        uint16_t amount = i == 12 ? 100 : i == 13 ? 250 : 0;
+        assert(drink_confirmation_prepare(&confirmation, &timer, 60, i * 1000,
+                                          i == 14 ? NULL : &reading, DRINK_HISTORY_EARLY, amount) == DRINK_HISTORY_OK);
+        if (i == 13) newest = confirmation.event.id;
+        settle_confirmation(&confirmation, &timer);
+    }
+    drink_confirmation_reopen(&confirmation);
+    clock_fixture.trusted = true;
+    clock_fixture.fail_read = false;
+    clock_fixture.value = (drink_datetime_t){ {2024, 3, 1}, 0, 0, 0 };
+
+    diag_event_t edit = { .kind = DIAG_EVENT_HISTORY_CORRECT, .sequence = 6,
+        .history = { .id = newest, .date = {2024, 2, 29}, .amount_ml = 150, .original_ml = 250 } };
+    scripted_step_t actions[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 2, .history = { .day_step = 1 } } },
+        { .seconds = 4, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 3,
+                                  .history = { .date = {2024, 2, 29}, .first = 9 } } },
+        { .seconds = 5, .fail_clock_read = true, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 4 } },
+        { .seconds = 6, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 5,
+                                  .history = { .date = {2024, 2, 23} } } },
+        { .seconds = 7, .set_history_fault = true, .history_fault = WRITE_DELTA, .event = edit },
+        { .seconds = 8, .set_history_fault = true, .event = edit },
+        { .seconds = 9, .set_history_fault = true, .history_fault = WRITE_DELTA, .persist_on_error = true, .event = edit },
+        { .seconds = 10, .set_history_fault = true, .event = edit },
+        { .seconds = 11, .event = edit },
+        { .seconds = 12, .event = edit },
+        { .seconds = 13, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 12, .short_mode = true } },
+        { .seconds = 14, .event = edit },
+        { .seconds = 15, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 14 } },
+        { .seconds = 16, .calendar = { {2024, 2, 28}, 22, 0, 0 }, .event = edit },
+        { .seconds = 17, .calendar = { {2024, 2, 29}, 22, 0, 0 },
+          .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 16 } },
+    };
+    actions[7].event.sequence = 7;
+    actions[7].event.history.original_ml = 300;
+    actions[8].event.sequence = 8;
+    actions[9].event.sequence = 9;
+    actions[9].event.history.original_ml = 150;
+    actions[9].event.history.amount_ml = 0;
+    actions[13].event.sequence = 13;
+    actions[15].event.sequence = 15;
+    actions[15].event.history.original_ml = 0;
+    run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+    assert(snapshots[2].history.status == DIAG_HISTORY_READY && snapshots[2].history.day.count == 0);
+    assert(snapshots[2].history.days == 7 && snapshots[2].pending_count == 1);
+    assert(snapshots[3].history.date.day == 29 && snapshots[3].history.day_index == 1);
+    assert(snapshots[3].history.day.count == 14 && snapshots[3].history.day.detail_count == 12);
+    assert(snapshots[3].history.day.measured_count == 2 && snapshots[3].history.day.total_ml == 350);
+    assert(snapshots[3].history.rows[0].minute == 13 && snapshots[3].history.rows[0].amount_ml == 250);
+    assert(snapshots[4].history.first == 9 && snapshots[4].history.rows[2].minute == 2);
+    assert(snapshots[5].history.status == DIAG_HISTORY_UNDATED && snapshots[5].pending_count == 1);
+    assert(snapshots[6].history.status == DIAG_HISTORY_OUTSIDE_WINDOW);
+    assert(snapshots[7].history.edit == DIAG_HISTORY_EDIT_FAILED && snapshots[7].history.day.total_ml == 350);
+    assert(snapshots[8].history.edit == DIAG_HISTORY_EDIT_STALE && snapshots[8].history.day.total_ml == 350);
+    assert(snapshots[9].history.edit == DIAG_HISTORY_EDIT_SAVED && snapshots[9].history.day.total_ml == 250);
+    assert(snapshots[10].history.edit == DIAG_HISTORY_EDIT_SAVED && snapshots[10].history.day.total_ml == 100);
+    assert(snapshots[10].history.day.count == 14 && snapshots[10].history.day.measured_count == 1);
+    assert(snapshots[11].history.edit == DIAG_HISTORY_EDIT_STALE && snapshots[11].history.day.total_ml == 100);
+    assert(snapshots[12].history.edit == DIAG_HISTORY_EDIT_STALE && snapshots[12].history.day.total_ml == 100);
+    assert(snapshots[14].history.status == DIAG_HISTORY_DIAGNOSTIC && snapshots[14].history.row_count == 0);
+    assert(snapshots[16].history.status == DIAG_HISTORY_OUTSIDE_WINDOW && snapshots[16].history.edit == DIAG_HISTORY_EDIT_STALE);
+    assert(snapshots[17].history.day_index == 0 && snapshots[17].today.total_ml == 100);
+    assert(snapshots[17].drink.next_reminder_ms == snapshots[2].drink.next_reminder_ms);
+    assert(snapshots[17].drink.confirmed_count == 0);
+    assert(timer_writes_by_snapshot[12] == timer_writes_by_snapshot[2]);
+    assert(timer_writes_by_snapshot[17] == timer_writes_by_snapshot[15]);
+
+    scripted_step_t reboot[] = {
+        { .seconds = 1, .timeout = true },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 1 } },
+    };
+    run_app_timeline(reboot, sizeof(reboot) / sizeof(reboot[0]));
+    assert(snapshots[2].history.day.count == 14 && snapshots[2].history.day.total_ml == 100);
+    assert(snapshots[2].history.rows[0].amount_ml == 0 && snapshots[2].history.rows[0].minute == 13);
+    assert(snapshots[2].pending_count == 1);
 }
 
 /** @brief Run the host persistence and App integration suites.
@@ -1306,6 +1402,7 @@ int main(void)
     app_rejects_unwritten_confirmation();
     intake_events();
     app_combined_intake_and_recovery();
+    app_history_pages_and_corrections();
     puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }

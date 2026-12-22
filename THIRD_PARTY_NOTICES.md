@@ -17,7 +17,7 @@
 
 | 内容 | 来源、范围及许可 |
 | --- | --- |
-| Noto Sans SC Regular | [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 的字形经子集化和栅格化，嵌入 `main/ui/drink_font.c`。采用 [SIL OFL 1.1][noto]，生成与增补来源见[调试记录 013][clock-notes]、[016][confirm-notes]和[017][intake-notes] |
+| Noto Sans SC Regular | [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 的字形经子集化和栅格化，嵌入 `main/ui/drink_font.c`。采用 [SIL OFL 1.1][noto]，生成与增补来源见[调试记录 013][clock-notes]、[016][confirm-notes]、[017][intake-notes]和[021][history-notes] |
 | Montserrat Medium | [Montserrat Project](https://github.com/JulietaUla/Montserrat) 的字体及 LVGL 生成的字形，包括固件默认的 Montserrat 14，采用 [SIL OFL 1.1][montserrat] |
 | Font Awesome 5 Free | [Font Awesome](https://github.com/FortAwesome/Font-Awesome/tree/5.x) 的字体及合入 LVGL 字库的图标字形。随附[上游许可][font-awesome]，字体采用 [SIL OFL 1.1][font-awesome-ofl]，上游独立图标适用 CC BY 4.0 |
 | DejaVu Sans | [DejaVu Fonts](https://dejavu-fonts.github.io/) 的字体及 LVGL 生成字形。随附[上游许可][dejavu]，其中列有 Bitstream 和 Arev 的相关条款 |
@@ -46,6 +46,7 @@
 [clock-notes]: docs/调试记录/013_M31蓝牙校时与RTC.md
 [confirm-notes]: docs/调试记录/016_M34确认与断电恢复.md
 [intake-notes]: docs/调试记录/017_M35每日目标与单次量.md
+[history-notes]: docs/调试记录/021_M36七日统计与水量修正.md
 [montserrat]: third_party/montserrat/LICENSE
 [font-awesome]: third_party/font-awesome/LICENSE
 [font-awesome-ofl]: third_party/font-awesome/OFL-1.1.txt

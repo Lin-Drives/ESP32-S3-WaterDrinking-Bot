@@ -31,6 +31,7 @@ typedef struct {
     int64_t service_us;
     int64_t accepted_us;
     uint32_t confirm_sequence;
+    uint32_t history_edit_sequence;
     bool local_confirm;
 } record_app_t;
 
@@ -266,6 +267,151 @@ static void update_history(diag_snapshot_t *snapshot, const record_app_t *record
 }
 
 /**
+ * @brief Locate a selected calendar date in the current local seven-day window.
+ * @param[in] days Recent dates in newest-first order.
+ * @param[in] count Number of usable dates.
+ * @param[in] target Selected absolute date, or zero to select today.
+ * @return Date index, or count if the selected date is outside the window.
+ */
+static int history_day_index(const drink_local_date_t *days, int count, drink_local_date_t target)
+{
+    if (target.year == 0) return 0;
+    for (int i = 0; i < count; ++i) {
+        if (days[i].year == target.year && days[i].month == target.month && days[i].day == target.day) return i;
+    }
+    return count;
+}
+
+/**
+ * @brief Find a retained detail by date and event ID even if its row has shifted.
+ * @param[in] history App-owned history.
+ * @param[in] request Date and identifier from the original edit.
+ * @param[out] detail Original event when still retained.
+ * @return True if the record is available on its original date.
+ */
+static bool find_history_detail(const drink_history_t *history, const diag_history_request_t *request,
+                                drink_history_event_t *detail)
+{
+    for (size_t i = 0; i < DRINK_HISTORY_DETAILS_PER_DAY; ++i) {
+        if (drink_history_detail(history, request->date, i, detail) != DRINK_HISTORY_OK) return false;
+        if (detail->id.boot == request->id.boot && detail->id.sequence == request->id.sequence) return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Commit a single replacement amount and reconcile uncertain storage outcomes.
+ * @param[in,out] records App-owned history and storage recovery state.
+ * @param[in,out] timer Timer store passed to the existing history reopen path.
+ * @param[in] minutes Current reminder interval, used by the storage coordinator.
+ * @param[in] request Correction with original amount, date and ID.
+ * @return Edit status backed by the durable history or its recovery outcome.
+ */
+static diag_history_edit_t correct_history(record_app_t *records, drink_timer_store_t *timer,
+                                           uint8_t minutes, const diag_history_request_t *request)
+{
+    drink_confirmation_t *transaction = &records->transaction;
+    drink_history_event_t detail;
+    if (!find_history_detail(transaction->history, request, &detail)) return DIAG_HISTORY_EDIT_STALE;
+    if (request->amount_ml > DRINK_AMOUNT_MAX_ML || request->amount_ml % DRINK_AMOUNT_STEP_ML != 0) {
+        return DIAG_HISTORY_EDIT_FAILED;
+    }
+    if (detail.amount_ml == request->amount_ml) return DIAG_HISTORY_EDIT_SAVED;
+    if (detail.amount_ml != request->original_ml) return DIAG_HISTORY_EDIT_STALE;
+
+    drink_history_result_t result = drink_history_correct(transaction->history, request->id, request->amount_ml);
+    if (result == DRINK_HISTORY_OK || result == DRINK_HISTORY_DUPLICATE) return DIAG_HISTORY_EDIT_SAVED;
+    ESP_LOGW(RECORD_TAG, "history correction failed result=%d", result);
+    drink_history_id_t watermark;
+    if (drink_history_watermark(transaction->history, &watermark) == DRINK_HISTORY_OK) {
+        return DIAG_HISTORY_EDIT_FAILED;
+    }
+
+    drink_confirmation_reopen(transaction);
+    if (drink_confirmation_step(transaction, timer, minutes) != DRINK_HISTORY_OK) {
+        records->service_us = esp_timer_get_time() + CONFIRM_RETRY_US;
+        return DIAG_HISTORY_EDIT_UNVERIFIED;
+    }
+    return find_history_detail(transaction->history, request, &detail) && detail.amount_ml == request->amount_ml ?
+           DIAG_HISTORY_EDIT_SAVED : DIAG_HISTORY_EDIT_FAILED;
+}
+
+/**
+ * @brief Project one bounded page of committed history and handle an optional correction.
+ * @param[in,out] snapshot App snapshot holding the calendar and retained response.
+ * @param[in,out] records App-owned history and confirmation state.
+ * @param[in,out] timer Timer store for storage recovery.
+ * @param[in] event UI request, identified by its sequence.
+ */
+static void process_history(diag_snapshot_t *snapshot, record_app_t *records,
+                            drink_timer_store_t *timer, const diag_event_t *event)
+{
+    diag_history_page_t *page = &snapshot->history;
+    const diag_history_request_t *request = &event->history;
+    bool editing = event->kind == DIAG_EVENT_HISTORY_CORRECT;
+    if (editing && event->sequence == records->history_edit_sequence && page->sequence == event->sequence) return;
+    *page = (diag_history_page_t){ .sequence = event->sequence, .status = DIAG_HISTORY_UNAVAILABLE };
+    if (snapshot->short_mode || event->short_mode) {
+        page->status = DIAG_HISTORY_DIAGNOSTIC;
+        return;
+    }
+    int64_t sampled_us = read_calendar(&snapshot->clock);
+    observe_calendar(records, &snapshot->clock, sampled_us / 1000);
+    if (editing) page->edit = DIAG_HISTORY_EDIT_FAILED;
+    drink_local_date_t days[DRINK_RECORD_RECENT_DAYS];
+    int count = (int)drink_record_recent_dates(&snapshot->clock, days);
+    if (count == 0) {
+        page->status = DIAG_HISTORY_UNDATED;
+        return;
+    }
+    page->today = days[0];
+    int index = history_day_index(days, count, request->date);
+    if (index < count) index += request->day_step;
+    if (index < 0 || index >= count) {
+        page->status = DIAG_HISTORY_OUTSIDE_WINDOW;
+        if (editing) page->edit = DIAG_HISTORY_EDIT_STALE;
+        return;
+    }
+    page->date = days[index];
+    page->days = (uint8_t)count;
+    page->day_index = (uint8_t)index;
+    drink_confirmation_t *transaction = &records->transaction;
+    if (transaction->stage != DRINK_CONFIRM_IDLE || transaction->history == NULL || transaction->boot == 0) return;
+    if (editing) {
+        uint32_t difference = event->sequence - records->history_edit_sequence;
+        bool fresh = event->sequence && (records->history_edit_sequence == 0 ||
+                     (difference != 0 && difference <= INT32_MAX));
+        if (fresh && request->date.year != 0 && request->day_step == 0) {
+            records->history_edit_sequence = event->sequence;
+            page->edit = correct_history(records, timer, snapshot->settings.interval_minutes, request);
+        } else {
+            page->edit = DIAG_HISTORY_EDIT_STALE;
+        }
+    }
+
+    drink_history_result_t result = drink_history_day(transaction->history, page->date, &page->day);
+    if (result != DRINK_HISTORY_OK) {
+        if (result == DRINK_HISTORY_EXPIRED) page->status = DIAG_HISTORY_EXPIRED;
+        return;
+    }
+    unsigned last_first = page->day.detail_count ? (page->day.detail_count - 1U) / DIAG_HISTORY_ROWS * DIAG_HISTORY_ROWS : 0;
+    page->first = request->first > last_first ? (uint8_t)last_first : request->first;
+    for (unsigned i = 0; i < DIAG_HISTORY_ROWS && page->first + i < page->day.detail_count; ++i) {
+        drink_history_event_t detail;
+        if (drink_history_detail(transaction->history, page->date, page->first + i, &detail) != DRINK_HISTORY_OK) return;
+        page->rows[i] = (diag_history_row_t){
+            .id = detail.id,
+            .amount_ml = detail.amount_ml,
+            .hour = detail.when.local.hour,
+            .minute = detail.when.local.minute,
+            .inferred = detail.when.status == DRINK_RECORD_DATE_INFERRED,
+        };
+        ++page->row_count;
+    }
+    page->status = DIAG_HISTORY_READY;
+}
+
+/**
  * @brief Close the active BLE window and publish the resulting UI phase.
  * @param[in,out] sync App-owned window state.
  * @param[in] phase Status to display after closing.
@@ -349,13 +495,13 @@ static void tick_clock(drink_clock_sync_t *sync, int64_t now_ms, bool interrupte
  * @param[in,out] daily Holds the daily state while a diagnostic run is active.
  * @param[in,out] store App-owned settings store.
  * @param[in,out] records App-owned history and confirmation state.
- * @param[in] timer Timer store used to check whether daily confirmations are writable.
+ * @param[in,out] timer Timer store for daily confirmation checks and storage recovery.
  * @param[in,out] intake App-owned goal and serving configuration.
  * @param[in,out] snapshot Latest complete view of App state.
  * @param[in] event Received FIFO event.
  */
 static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_store_t *store,
-                          record_app_t *records, const drink_timer_store_t *timer,
+                          record_app_t *records, drink_timer_store_t *timer,
                           drink_intake_store_t *intake, diag_snapshot_t *snapshot, const diag_event_t *event)
 {
     int64_t now_ms = esp_timer_get_time() / 1000;
@@ -415,6 +561,10 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
         snapshot->intake_load_result = intake->load_result;
         break;
     }
+    case DIAG_EVENT_HISTORY_READ:
+    case DIAG_EVENT_HISTORY_CORRECT:
+        process_history(snapshot, records, timer, event);
+        break;
     case DIAG_EVENT_SHORT_MODE:
         if (blocked) {
             snapshot->result = DRINK_FSM_IGNORED;
@@ -430,6 +580,7 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
             }
             if (snapshot->result == DRINK_FSM_OK) {
                 snapshot->short_mode = event->short_mode;
+                snapshot->history = (diag_history_page_t){ .status = DIAG_HISTORY_DIAGNOSTIC };
                 ESP_LOGI(TAG, "short test=%d", snapshot->short_mode);
             }
         }

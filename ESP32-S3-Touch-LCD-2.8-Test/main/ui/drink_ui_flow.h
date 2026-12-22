@@ -22,6 +22,8 @@ typedef enum {
     DRINK_UI_REMINDER,
     DRINK_UI_CONFIRMED,
     DRINK_UI_SNOOZED,
+    DRINK_UI_HISTORY,
+    DRINK_UI_HISTORY_EDIT,
     DRINK_UI_PAGE_COUNT,
 } drink_ui_page_t;
 

@@ -70,7 +70,7 @@ void drink_ui_sync(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *previous,
 {
     if (previous->round == 0) flow->snoozed_fill = FIRST_REMINDER_FILL;
     if (current->phase == DRINK_FSM_REMINDING) {
-        if (flow->page < DRINK_UI_REMINDER) {
+        if (flow->page < DRINK_UI_REMINDER || flow->page >= DRINK_UI_HISTORY) {
             flow->return_page = flow->page == DRINK_UI_CONTROLS ? DRINK_UI_HOME : flow->page;
         }
         if (flow->page != DRINK_UI_REMINDER) drink_ui_open(flow, DRINK_UI_REMINDER, now_ms);
@@ -78,7 +78,7 @@ void drink_ui_sync(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *previous,
     }
 
     if (previous->round != 0 && current->confirmed_count > previous->confirmed_count) {
-        if (flow->page < DRINK_UI_REMINDER) {
+        if (flow->page < DRINK_UI_REMINDER || flow->page >= DRINK_UI_HISTORY) {
             flow->return_page = flow->page == DRINK_UI_CONTROLS ? DRINK_UI_HOME : flow->page;
         }
         flow->feedback_fill = drink_ui_fill(flow, previous);
@@ -108,6 +108,8 @@ void drink_ui_tick(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *drink, int
         break;
     case DRINK_UI_SETTINGS:
     case DRINK_UI_INTAKE:
+    case DRINK_UI_HISTORY:
+    case DRINK_UI_HISTORY_EDIT:
         if (!saving && idle >= 60000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_CLOCK:

@@ -225,7 +225,7 @@ static void frame(unsigned elapsed)
     assert(drink_fsm_advance(&fsm, clock_ms) == DRINK_FSM_OK);
     drink_fsm_snapshot(&fsm, &backend.drink);
     apply_snapshot(&backend, esp_timer_get_time());
-    drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending || intake_pending);
+    drink_ui_tick(&flow, &latest.drink, clock_ms, save_pending || intake_pending || history_ui.saving);
     run_stress(clock_ms);
     show_page(input);
     update_backlight();
@@ -377,6 +377,7 @@ static void test_intake_editor(void)
     assert(command.kind == DIAG_EVENT_SAVE_INTAKE && intake_pending == command.sequence);
     assert(command.intake.goal_ml == 4000 && command.intake.amount_ml == 250);
     assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存中") == 0);
+    save_screen("intake-saving");
     backend.intake_save_sequence = command.sequence + 1;
     frame(35);
     tap(60, 297);
@@ -517,14 +518,183 @@ static void test_today_display(void)
     backend.today.total_ml = (uint64_t)UINT16_MAX * (UINT32_MAX - 1);
     backend.today.goal_ml = 10000;
     frame(35);
-    check_caption(lv_label_get_text(today_count), &drink_font_zh, 232);
-    check_caption(lv_label_get_text(today_amount), &drink_font_zh, 232);
-    check_caption(lv_label_get_text(today_goal), &drink_font_zh, 232);
+    check_caption(lv_label_get_text(today_count), &drink_font_zh, lv_obj_get_width(today_count));
+    check_caption(lv_label_get_text(today_amount), &drink_font_zh, lv_obj_get_width(today_amount));
+    check_caption(lv_label_get_text(today_goal), &drink_font_zh, lv_obj_get_width(today_goal));
     backend.today.goal_ml = 0;
     frame(35);
     assert(lv_label_get_text(today_goal)[0] == 0 && lv_obj_has_flag(today_bar, LV_OBJ_FLAG_HIDDEN));
     backend.today = (drink_intake_today_t){0};
     frame(35);
+}
+
+/**
+ * @brief Feed the response for the most recent history request through the snapshot handoff.
+ * @param[in] page App-projected history data.
+ */
+static void reply_history(diag_history_page_t page)
+{
+    assert(command.kind == DIAG_EVENT_HISTORY_READ || command.kind == DIAG_EVENT_HISTORY_CORRECT);
+    page.sequence = command.sequence;
+    backend.history = page;
+    frame(35);
+}
+
+/** @brief Exercise the seven-day flow with actual LVGL input, including a reminder mid-edit. */
+static void test_history_ui(void)
+{
+    assert(visible == DRINK_UI_HOME);
+    backend.clock.valid = false;
+    backend.pending_count = 100;
+    unsigned before = sends;
+    tap(120, 192);
+    tap(120, 192);
+    assert(visible == DRINK_UI_CONTROLS && sends == before);
+    tap(83, 192);
+    assert(visible == DRINK_UI_HISTORY && sends == before + 1 && command.kind == DIAG_EVENT_HISTORY_READ);
+    backend.history = (diag_history_page_t){ .sequence = command.sequence + 1, .status = DIAG_HISTORY_READY };
+    frame(35);
+    assert(history_ui.pending == command.sequence);
+    reply_history((diag_history_page_t){ .status = DIAG_HISTORY_UNDATED });
+    assert(strcmp(lv_label_get_text(history_view.date), "待校时") == 0);
+    assert(strcmp(lv_label_get_text(history_view.pending), "100 待核对") == 0);
+    check_caption(lv_label_get_text(history_view.pending), &drink_font_zh, 91);
+    save_screen("history-undated");
+
+    backend.clock = (drink_clock_reading_t){ true, { {2024, 3, 1}, 1, 0, 0 } };
+    frame(35);
+    assert(history_ui.pending == command.sequence && sends == before + 2);
+    diag_history_page_t empty = {
+        .today = {2024, 3, 1}, .date = {2024, 3, 1}, .days = 7, .status = DIAG_HISTORY_READY,
+    };
+    reply_history(empty);
+    assert(strcmp(lv_label_get_text(history_view.amount), "当天无记录") == 0);
+    save_screen("history-empty");
+    contact(35, 72, LV_INDEV_STATE_PRESSED);
+    contact(8, 72, LV_INDEV_STATE_PRESSED);
+    contact(8, 72, LV_INDEV_STATE_RELEASED);
+    assert(sends == before + 2);
+    tap(35, 72);
+    assert(command.history.day_step == 1);
+    diag_history_page_t mixed = {
+        .today = {2024, 3, 1}, .date = {2024, 2, 29}, .days = 7, .day_index = 1,
+        .day = { .total_ml = 350, .count = 14, .measured_count = 2, .detail_count = 12 },
+        .rows = {
+            { .id = {1, 14}, .amount_ml = 250, .hour = 23, .minute = 59 },
+            { .id = {1, 13}, .amount_ml = 100, .hour = 21, .minute = 45, .inferred = true },
+            { .id = {1, 12}, .hour = 18, .minute = 32 },
+        },
+        .row_count = 3, .status = DIAG_HISTORY_READY,
+    };
+    reply_history(mixed);
+    assert(strcmp(lv_label_get_text(history_view.count), "全日 14 次") == 0);
+    assert(strcmp(lv_label_get_text(history_view.amount), "已知约 350 mL") == 0);
+    assert(strcmp(lv_label_get_text(history_view.coverage), "仅最近 12 条明细") == 0);
+    for (unsigned i = 0; i < DIAG_HISTORY_ROWS; ++i) {
+        check_caption(lv_label_get_text(lv_obj_get_child(history_view.rows[i], 0)), &drink_font_zh, 216);
+    }
+    save_screen("history-mixed");
+    tap(194, 298);
+    assert(command.history.first == 3 && command.history.date.day == 29);
+    diag_history_page_t next = mixed;
+    next.first = 3;
+    next.rows[0] = (diag_history_row_t){ .id = {1, 11}, .hour = 17, .minute = 12 };
+    reply_history(next);
+    assert(strcmp(lv_label_get_text(history_view.range), "4-6 / 12") == 0);
+    tap(46, 298);
+    assert(command.history.first == 0);
+    reply_history(mixed);
+
+    tap(115, 216);
+    assert(visible == DRINK_UI_HISTORY_EDIT && history_ui.draft.id.sequence == 13);
+    tap(93, 187);
+    assert(history_ui.draft.amount_ml == 150);
+    save_screen("history-edit");
+    before = sends;
+    contact(120, 284, LV_INDEV_STATE_PRESSED);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && sends == before);
+    contact(120, 284, LV_INDEV_STATE_RELEASED);
+    assert(sends == before);
+    frame(61000);
+    tap(120, 282);
+    accept_drink_command();
+    at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
+    assert(visible == DRINK_UI_HISTORY_EDIT && history_ui.draft.amount_ml == 150 && sends == before + 1);
+
+    queue_full = true;
+    tap(115, 285);
+    assert(!history_ui.pending && strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
+    queue_full = false;
+    tap(115, 285);
+    assert(history_ui.saving && command.kind == DIAG_EVENT_HISTORY_CORRECT);
+    assert(command.history.date.day == 29 && command.history.amount_ml == 150 &&
+           command.history.original_ml == 100 && command.history.id.sequence == 13);
+    tap(115, 285);
+    tap(33, 26);
+    assert(sends == before + 2 && visible == DRINK_UI_HISTORY_EDIT);
+    save_screen("history-saving");
+    mixed.edit = DIAG_HISTORY_EDIT_FAILED;
+    reply_history(mixed);
+    assert(history_ui.draft.amount_ml == 150 && !history_ui.pending);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "保存失败，请重试") == 0);
+    tap(115, 285);
+    mixed.edit = DIAG_HISTORY_EDIT_SAVED;
+    mixed.rows[1].amount_ml = 150;
+    mixed.day.total_ml = 400;
+    reply_history(mixed);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(history_view.save, 0)), "已保存") == 0);
+    save_screen("history-saved");
+    tap(115, 285);
+    assert(sends == before + 3 && history_ui.draft.original_ml == 150);
+    tap(33, 26);
+    assert(visible == DRINK_UI_HISTORY && command.kind == DIAG_EVENT_HISTORY_READ);
+    mixed.edit = DIAG_HISTORY_EDIT_NONE;
+    reply_history(mixed);
+    tap(33, 26);
+    assert(visible == DRINK_UI_CONTROLS);
+
+    lv_mem_monitor_t before_pool;
+    lv_mem_monitor(&before_pool);
+    size_t smallest = before_pool.free_biggest_size;
+    for (unsigned i = 0; i < 20; ++i) {
+        tap(120, 192);
+        assert(visible == DRINK_UI_HISTORY);
+        reply_history(mixed);
+        tap(120, 179);
+        assert(visible == DRINK_UI_HISTORY_EDIT);
+        lv_mem_monitor_t editing_pool;
+        lv_mem_monitor(&editing_pool);
+        if (editing_pool.free_biggest_size < smallest) smallest = editing_pool.free_biggest_size;
+        tap(35, 26);
+        reply_history(mixed);
+        tap(35, 26);
+        assert(visible == DRINK_UI_CONTROLS);
+    }
+    lv_mem_monitor_t after_pool;
+    lv_mem_monitor(&after_pool);
+    assert(smallest >= 2048 && after_pool.free_size + 512 >= before_pool.free_size);
+    printf("drink_ui history: 20 traversals, smallest editor block %zu B, free %zu -> %zu B\n",
+           smallest, (size_t)before_pool.free_size, (size_t)after_pool.free_size);
+
+    tap(120, 192);
+    diag_history_page_t maximum = mixed;
+    maximum.day.count = UINT32_MAX;
+    maximum.day.measured_count = UINT32_MAX - 1;
+    maximum.day.total_ml = (uint64_t)UINT16_MAX * (UINT32_MAX - 1);
+    reply_history(maximum);
+    check_caption(lv_label_get_text(history_view.count), &drink_font_zh, lv_obj_get_width(history_view.count));
+    check_caption(lv_label_get_text(history_view.amount), &drink_font_zh, lv_obj_get_width(history_view.amount));
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER);
+    tap(120, 226);
+    accept_drink_command();
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_HISTORY && history_ui.pending == command.sequence);
+    assert(command.kind == DIAG_EVENT_HISTORY_READ && command.history.date.day == 29);
+    reply_history(mixed);
+    tap(33, 26);
+    assert(visible == DRINK_UI_CONTROLS);
 }
 
 /**
@@ -558,16 +728,17 @@ int main(void)
     save_screen("home");
     lv_area_t hint_area;
     lv_obj_get_coords(screens[DRINK_UI_HOME].message, &hint_area);
+    assert(hint_area.y1 == 68 && hint_area.y2 < lv_obj_get_y(screens[DRINK_UI_HOME].actor));
 
     /* Opening over the future confirm button and repeating there must never record a drink. */
     contact(120, 290, LV_INDEV_STATE_PRESSED);
     assert(visible == DRINK_UI_CONTROLS && sends == 0);
     frame(800);
-    contact(120, 290, LV_INDEV_STATE_RELEASED);
+    contact(239, 319, LV_INDEV_STATE_PRESSED);
+    contact(239, 319, LV_INDEV_STATE_RELEASED);
     assert(sends == 0);
     tap(120, 290);
     assert(sends == 0);
-
     /* This repeat starts inside the window and releases beyond it while still a short click. */
     frame(210);
     contact(126, 285, LV_INDEV_STATE_PRESSED);
@@ -580,19 +751,47 @@ int main(void)
     assert(strcmp(lv_label_get_text(today_count), "今日待校时") == 0);
     lv_obj_t *confirm = lv_obj_get_child(screens[visible].root, -1);
     assert(lv_obj_get_y(confirm) - (hint_area.y1 + hint_area.y2) / 2 >= 55);
+    assert(lv_obj_get_width(screens[visible].actor) == 112);
     save_screen("controls");
 
-    /* A long press on an active button and an unsuccessful enqueue must never record. */
+    /* contact() leaves 35 ms after the up sample and takes 35 ms to sample down. */
+    frame(329);
+    tap(144, 290); /* 24 px at 399 ms is still a repeat. */
+    assert(sends == 0 && lv_label_get_text(screens[visible].status)[0] == '\0');
+    frame(330);
+    queue_full = true;
+    tap(120, 290); /* 400 ms after the repeat's release allows a fresh attempt. */
+    assert(sends == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
+    queue_full = false;
+
+    /* A drag within the button or onto it from the background cannot confirm. */
     frame(400);
+    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    contact(170, 280, LV_INDEV_STATE_PRESSED);
+    contact(170, 280, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+    contact(120, 260, LV_INDEV_STATE_PRESSED);
+    frame(800);
+    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    contact(120, 280, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+
+    contact(223, 290, LV_INDEV_STATE_PRESSED);
+    contact(224, 290, LV_INDEV_STATE_PRESSED);
+    contact(223, 290, LV_INDEV_STATE_PRESSED);
+    contact(223, 290, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+
+    contact(120, 280, LV_INDEV_STATE_PRESSED);
+    contact(140, 280, LV_INDEV_STATE_RELEASED);
+    assert(sends == 0);
+
+    /* A long press on an active button must never record. */
     contact(120, 280, LV_INDEV_STATE_PRESSED);
     frame(800);
     contact(120, 280, LV_INDEV_STATE_RELEASED);
     assert(sends == 0);
-    queue_full = true;
-    tap(120, 280);
-    assert(sends == 0);
-    assert(strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
-    queue_full = false;
     tap(120, 280);
     assert(sends == 1 && command.round == 1);
     assert(shown_waiting == 1 && shown_committed == 0);
@@ -613,8 +812,13 @@ int main(void)
 
     tap(200, 28);
     assert(visible == DRINK_UI_CONTROLS);
-    frame(15000);
+    contact(120, 290, LV_INDEV_STATE_PRESSED);
+    at(flow.activity_ms + 14999);
+    assert(visible == DRINK_UI_CONTROLS);
+    at(flow.activity_ms + 15000);
     assert(visible == DRINK_UI_HOME);
+    contact(120, 290, LV_INDEV_STATE_RELEASED);
+    assert(visible == DRINK_UI_HOME && sends == 1);
     tap(200, 28);
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS);
@@ -668,9 +872,36 @@ int main(void)
     tap(60, 294);
     assert(visible == DRINK_UI_SETTINGS && latest.drink.next_reminder_ms == deadline);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "2026-12-20 09:35") == 0);
+    unsigned before_back_repeat = sends;
+    contact(40, 294, LV_INDEV_STATE_PRESSED);
+    contact(120, 294, LV_INDEV_STATE_PRESSED);
+    contact(120, 294, LV_INDEV_STATE_RELEASED);
+    assert(visible == DRINK_UI_SETTINGS && sends == before_back_repeat);
+    contact(120, 294, LV_INDEV_STATE_PRESSED);
+    contact(40, 294, LV_INDEV_STATE_RELEASED);
+    assert(visible == DRINK_UI_SETTINGS && sends == before_back_repeat);
+
     tap(40, 294);
     assert(visible == DRINK_UI_CONTROLS);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "12/20 09:35") == 0);
+    tap(40, 294); /* A second contact on the settings Back position must not confirm. */
+    tap(55, 290);
+    assert(sends == before_back_repeat && visible == DRINK_UI_CONTROLS);
+
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS);
+    tap(40, 294);
+    assert(visible == DRINK_UI_CONTROLS);
+    contact(120, 294, LV_INDEV_STATE_PRESSED); /* A displaced contact starts 70 ms after Back. */
+    frame(125);
+    contact(120, 294, LV_INDEV_STATE_RELEASED);
+    assert(sends == before_back_repeat);
+    tap(64, 294); /* The 24 px boundary still applies after the initial settling period. */
+    assert(sends == before_back_repeat);
+    queue_full = true;
+    tap(65, 294); /* 25 px from Back reaches the confirmation queue. */
+    assert(strcmp(lv_label_get_text(screens[visible].status), "操作繁忙，请重试") == 0);
+    queue_full = false;
     save_screen("controls-with-date");
     test_intake_editor();
     test_today_display();
@@ -699,7 +930,9 @@ int main(void)
     assert(!save_pending && latest.settings.interval_minutes == 50);
     assert(strcmp(lv_label_get_text(screens[visible].status), "已保存") == 0);
     tap(37, 70);
-    frame(60000);
+    at(flow.activity_ms + 59999);
+    assert(visible == DRINK_UI_SETTINGS);
+    at(flow.activity_ms + 60000);
     assert(visible == DRINK_UI_HOME);
     tap(120, 220);
     tap(200, 28);
@@ -803,8 +1036,11 @@ int main(void)
     assert(visible == DRINK_UI_HOME && !mode_pending);
     assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
     save_screen("home-short");
-    tap(120, 78);
-    assert(visible == DRINK_UI_CONTROLS);
+    unsigned short_sends = sends;
+    tap(120, 319);
+    tap(120, 295);
+    assert(visible == DRINK_UI_CONTROLS && sends == short_sends);
+    save_screen("controls-short");
     tap(200, 28);
     tap(205, 70);
     tap(120, 190);
@@ -831,6 +1067,10 @@ int main(void)
         frame(550);
         contact(120, 228, LV_INDEV_STATE_RELEASED);
         assert(sends == before_confirm && visible == DRINK_UI_REMINDER);
+        contact(5, 230, LV_INDEV_STATE_PRESSED);
+        contact(120, 230, LV_INDEV_STATE_PRESSED);
+        contact(120, 230, LV_INDEV_STATE_RELEASED);
+        assert(sends == before_confirm);
         tap(120, 228);
         assert(command.kind == DIAG_EVENT_CONFIRM && command.short_mode);
         accept_drink_command();
@@ -865,17 +1105,56 @@ int main(void)
     assert(visible == DRINK_UI_CONTROLS);
     test_intake_preemption();
 
+    /* A deliberate tap after settings Back still records once, even with a second tap pending. */
+    unsigned before_settings_confirm = sends;
+    uint64_t count_after_settings = latest.drink.confirmed_count;
+    frame(120);
+    tap(120, 294);
+    assert(sends == before_settings_confirm + 1 && command.kind == DIAG_EVENT_CONFIRM);
+    tap(120, 294);
+    assert(sends == before_settings_confirm + 1);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == count_after_settings + 1);
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+
     /* A distinct touch on the same button can confirm immediately after expansion. */
-    frame(15000);
     assert(visible == DRINK_UI_HOME);
     before = sends;
     uint64_t count = latest.drink.confirmed_count;
     tap(120, 290);
     assert(visible == DRINK_UI_CONTROLS && sends == before);
-    tap(175, 290);
+    tap(145, 290); /* 25 px from the opening coordinate allows immediate confirmation. */
     assert(sends == before + 1 && command.kind == DIAG_EVENT_CONFIRM);
     accept_drink_command();
     assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == count + 1);
+
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    at(latest.drink.next_reminder_ms - 160);
+    tap(120, 228);
+    assert(visible == DRINK_UI_CONTROLS);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER);
+    tap(120, 228);
+    assert(sends == before + 2 && command.kind == DIAG_EVENT_CONFIRM);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == count + 2);
+
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    at(latest.drink.next_reminder_ms - 440);
+    tap(200, 28);
+    tap(200, 28);
+    assert(visible == DRINK_UI_SETTINGS);
+    tap(40, 278);
+    assert(visible == DRINK_UI_CONTROLS);
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER);
+    tap(40, 254); /* The new reminder accepts a fresh tap within the old Back window. */
+    assert(sends == before + 3 && command.kind == DIAG_EVENT_CONFIRM);
+    accept_drink_command();
+    assert(visible == DRINK_UI_CONFIRMED && latest.drink.confirmed_count == count + 3);
+
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    test_history_ui();
 
     for (unsigned style = 0; style < DRINK_STYLE_COUNT; ++style) {
         for (unsigned tier = 0; tier < 4; ++tier) check_caption(reminder_text[style][tier], &drink_font_zh, 224);

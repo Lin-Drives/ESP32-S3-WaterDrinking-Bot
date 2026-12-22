@@ -20,6 +20,7 @@ extern "C" {
 
 #define DIAG_SHORT_SNOOZE_SECONDS 15
 #define DIAG_SHORT_SNOOZE_MS (DIAG_SHORT_SNOOZE_SECONDS * INT64_C(1000))
+#define DIAG_HISTORY_ROWS 3
 
 typedef enum {
     DIAG_EVENT_PING,
@@ -31,18 +32,71 @@ typedef enum {
     DIAG_EVENT_CLOCK_CANCEL,
     DIAG_EVENT_CLOCK_CONFIRM,
     DIAG_EVENT_SAVE_INTAKE,
+    DIAG_EVENT_HISTORY_READ,
+    DIAG_EVENT_HISTORY_CORRECT,
 } diag_event_kind_t;
+
+typedef struct {
+    drink_history_id_t id; /* Used only for correction. */
+    drink_local_date_t date; /* Zero for a query of today. */
+    uint16_t amount_ml;
+    uint16_t original_ml;
+    uint8_t first;
+    int8_t day_step; /* Positive toward older dates. */
+} diag_history_request_t;
 
 typedef struct {
     diag_event_kind_t kind;
     uint64_t round;
     uint32_t sequence;
     int64_t sent_us;
-    drink_settings_t settings;
     bool short_mode;
-    uint32_t clock_request;
-    drink_intake_settings_t intake;
+    union {
+        drink_settings_t settings;
+        uint32_t clock_request;
+        drink_intake_settings_t intake;
+        diag_history_request_t history;
+    };
 } diag_event_t;
+
+typedef enum {
+    DIAG_HISTORY_READY,
+    DIAG_HISTORY_UNDATED,
+    DIAG_HISTORY_UNAVAILABLE,
+    DIAG_HISTORY_OUTSIDE_WINDOW,
+    DIAG_HISTORY_EXPIRED,
+    DIAG_HISTORY_DIAGNOSTIC,
+} diag_history_status_t;
+
+typedef enum {
+    DIAG_HISTORY_EDIT_NONE,
+    DIAG_HISTORY_EDIT_SAVED,
+    DIAG_HISTORY_EDIT_STALE,
+    DIAG_HISTORY_EDIT_FAILED,
+    DIAG_HISTORY_EDIT_UNVERIFIED,
+} diag_history_edit_t;
+
+typedef struct {
+    drink_history_id_t id;
+    uint16_t amount_ml;
+    uint8_t hour;
+    uint8_t minute;
+    bool inferred;
+} diag_history_row_t;
+
+typedef struct {
+    drink_history_day_t day;
+    diag_history_row_t rows[DIAG_HISTORY_ROWS];
+    uint32_t sequence;
+    drink_local_date_t date;
+    drink_local_date_t today;
+    uint8_t day_index;
+    uint8_t days;
+    uint8_t first;
+    uint8_t row_count;
+    diag_history_status_t status;
+    diag_history_edit_t edit;
+} diag_history_page_t;
 
 typedef enum {
     DIAG_RECORD_IDLE,
@@ -85,6 +139,7 @@ typedef struct {
     uint32_t intake_save_sequence;
     drink_intake_save_result_t intake_save_result;
     drink_intake_today_t today;
+    diag_history_page_t history;
 } diag_snapshot_t;
 
 extern QueueHandle_t diag_events;

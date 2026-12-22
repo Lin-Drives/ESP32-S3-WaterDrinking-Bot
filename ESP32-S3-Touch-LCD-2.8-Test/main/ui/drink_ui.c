@@ -28,8 +28,9 @@ LV_FONT_DECLARE(drink_font_clock);
 #define STRESS_STEP_MS 100
 #define MOTION_INTERVAL_CAPACITY 48
 #define MOTION_PERIOD_MS 40
-#define EXPAND_REPEAT_US 400000
-#define EXPAND_REPEAT_RADIUS_PX 24
+#define CONTROLS_REPEAT_US 400000
+#define CONTROLS_REPEAT_RADIUS_PX 24
+#define SETTINGS_BACK_SETTLE_US 120000
 
 typedef enum {
     UI_OPEN_SETTINGS,
@@ -60,6 +61,19 @@ typedef enum {
     UI_AMOUNT_PLUS,
     UI_GOAL_PRESET,
     UI_AMOUNT_PRESET = UI_GOAL_PRESET + 4,
+    UI_OPEN_HISTORY = UI_AMOUNT_PRESET + 4,
+    UI_HISTORY_BACK,
+    UI_HISTORY_OLDER,
+    UI_HISTORY_NEWER,
+    UI_HISTORY_PREVIOUS,
+    UI_HISTORY_NEXT,
+    UI_HISTORY_REFRESH,
+    UI_HISTORY_ROW,
+    UI_HISTORY_EDIT_BACK = UI_HISTORY_ROW + DIAG_HISTORY_ROWS,
+    UI_HISTORY_SAVE,
+    UI_HISTORY_MINUS,
+    UI_HISTORY_PLUS,
+    UI_HISTORY_PRESET,
     UI_MINUTES = 100,
 } ui_control_t;
 
@@ -101,6 +115,7 @@ static lv_obj_t *today_count;
 static lv_obj_t *today_amount;
 static lv_obj_t *today_goal;
 static lv_obj_t *today_bar;
+static lv_obj_t *history_entry;
 static drink_intake_settings_t intake_draft;
 static uint32_t intake_pending;
 static lv_obj_t *intake_back;
@@ -111,6 +126,39 @@ static const uint16_t intake_presets[2][4] = {
     {2000, 3000, 4000, 0},
     {100, 150, 250, 0},
 };
+static struct {
+    diag_history_page_t page;
+    diag_history_request_t draft;
+    const char *list_hint;
+    const char *edit_hint;
+    uint32_t pending;
+    bool saving;
+    bool saved;
+    bool stale;
+    uint8_t hour;
+    uint8_t minute;
+} history_ui;
+static struct {
+    lv_obj_t *date;
+    lv_obj_t *count;
+    lv_obj_t *amount;
+    lv_obj_t *coverage;
+    lv_obj_t *pending;
+    lv_obj_t *older;
+    lv_obj_t *newer;
+    lv_obj_t *rows[DIAG_HISTORY_ROWS];
+    lv_obj_t *previous;
+    lv_obj_t *next;
+    lv_obj_t *page_button;
+    lv_obj_t *range;
+    lv_obj_t *edit_date;
+    lv_obj_t *edit_value;
+    lv_obj_t *edit_back;
+    lv_obj_t *save;
+    lv_obj_t *minus;
+    lv_obj_t *plus;
+    lv_obj_t *presets[4];
+} history_view;
 static lv_obj_t *diag_events_label;
 static lv_obj_t *diag_timing;
 static lv_obj_t *diag_stack;
@@ -127,10 +175,16 @@ static unsigned diagnostic_brightness = 70;
 static int64_t touch_input_us;
 static drink_ui_page_t touch_destination;
 static struct {
+    int64_t edge_us;
+    lv_obj_t *target;
+    lv_point_t origin;
+} touch_down;
+static struct {
     lv_point_t origin;
     int64_t until_us;
+    int64_t confirm_after_us;
     bool awaiting_release;
-} expand_repeat;
+} controls_repeat;
 static int64_t confirm_touch_us;
 static uint32_t confirm_touch_sequence;
 static bool confirm_committed;
@@ -163,6 +217,13 @@ static void report_memory(bool periodic);
 static void prepare_settings_subpage(drink_ui_page_t page);
 
 /**
+ * @brief Handle a history navigation or edit after a complete tap.
+ * @param[in] control Identifier of the tapped control.
+ * @param[in] now_us Monotonic input time in microseconds.
+ */
+static void click_history(uintptr_t control, int64_t now_us);
+
+/**
  * @brief Associate a recognized navigation or operation with the input sample.
  * @param[in] destination The screen that should first display the result.
  */
@@ -182,6 +243,8 @@ static const char *const page_name[DRINK_UI_PAGE_COUNT] = {
     [DRINK_UI_REMINDER] = "Reminder",
     [DRINK_UI_CONFIRMED] = "Confirmed",
     [DRINK_UI_SNOOZED] = "Snoozed",
+    [DRINK_UI_HISTORY] = "History",
+    [DRINK_UI_HISTORY_EDIT] = "Correct amount",
 };
 
 static const char *const reminder_text[DRINK_STYLE_COUNT][4] = {
@@ -480,6 +543,36 @@ static bool send_clock(diag_event_kind_t kind, int64_t now_us)
 }
 
 /**
+ * @brief Identify controls that require a stationary touch throughout a tap.
+ * @param[in] control Button identifier.
+ * @return True for confirmation, settings return and save, or a history action.
+ */
+static bool requires_stationary_touch(uintptr_t control)
+{
+    return control == UI_CONFIRM || control == UI_BACK_CONTROLS || control == UI_SAVE ||
+           (control >= UI_OPEN_HISTORY && control < UI_MINUTES);
+}
+
+/**
+ * @brief Check that the pointer started on the control and stayed within tap limits.
+ * @param[in] event LVGL pressing or short-click event on the control.
+ * @return True if the sampled touch is still a valid tap.
+ */
+static bool is_stationary_touch(lv_event_t *event)
+{
+    lv_obj_t *target = lv_event_get_current_target(event);
+    lv_indev_t *pointer = lv_indev_get_act();
+    if (!pointer || touch_down.target != target) return false;
+
+    lv_point_t point;
+    lv_indev_get_point(pointer, &point);
+    int limit = pointer->driver->scroll_limit;
+    return lv_obj_hit_test(target, &point) &&
+           LV_ABS(point.x - touch_down.origin.x) < limit &&
+           LV_ABS(point.y - touch_down.origin.y) < limit;
+}
+
+/**
  * @brief Handle an independent short tap on a visible control.
  * @param[in] event LVGL short-click event with the control identifier as user data.
  */
@@ -491,6 +584,20 @@ static void click_control(lv_event_t *event)
     int64_t now_ms = now_us / 1000;
     flow.activity_ms = now_ms;
     uintptr_t control = (uintptr_t)lv_event_get_user_data(event);
+    if (requires_stationary_touch(control) && !is_stationary_touch(event)) return;
+    if (control >= UI_OPEN_HISTORY && control < UI_MINUTES) {
+        lv_obj_t *target = lv_event_get_current_target(event);
+        lv_indev_t *pointer = lv_indev_get_act();
+        lv_point_t point;
+        lv_area_t area;
+        if (!pointer) return;
+        lv_indev_get_point(pointer, &point);
+        lv_obj_get_coords(target, &area);
+        if (point.x >= area.x1 && point.x <= area.x2 && point.y >= area.y1 && point.y <= area.y2) {
+            click_history(control, now_us);
+        }
+        return;
+    }
     if (flow.page == DRINK_UI_INTAKE) {
         click_intake(control, now_us);
         return;
@@ -501,6 +608,9 @@ static void click_control(lv_event_t *event)
         enter_settings(now_ms);
         return;
     case UI_BACK_CONTROLS:
+        controls_repeat.origin = touch_down.origin;
+        controls_repeat.until_us = now_us + CONTROLS_REPEAT_US;
+        controls_repeat.confirm_after_us = now_us + SETTINGS_BACK_SETTLE_US;
         expect_touch_page(DRINK_UI_CONTROLS);
         drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
         return;
@@ -548,6 +658,7 @@ static void click_control(lv_event_t *event)
         drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
         return;
     case UI_CONFIRM:
+        if (visible == DRINK_UI_CONTROLS && touch_down.edge_us < controls_repeat.confirm_after_us) return;
         send_operation(DIAG_EVENT_CONFIRM, now_us);
         return;
     case UI_SNOOZE:
@@ -604,14 +715,21 @@ static void click_control(lv_event_t *event)
  */
 static void press(lv_event_t *event)
 {
-    (void)event;
     if (flow.page != visible) return;
+
+    lv_indev_t *pointer = lv_indev_get_act();
+    int64_t edge_us = lvgl_probe_touch_edge();
+    if (touch_down.target == NULL || touch_down.edge_us != edge_us) {
+        touch_down.edge_us = edge_us;
+        touch_down.target = lv_event_get_current_target(event);
+        lv_indev_get_point(pointer, &touch_down.origin);
+    }
+
     int64_t now_ms = esp_timer_get_time() / 1000;
     flow.activity_ms = now_ms;
     if (flow.page == DRINK_UI_HOME && latest.drink.round != 0) {
-        lv_indev_t *pointer = lv_indev_get_act();
-        lv_indev_get_point(pointer, &expand_repeat.origin);
-        expand_repeat.awaiting_release = true;
+        controls_repeat.origin = touch_down.origin;
+        controls_repeat.awaiting_release = true;
         lv_indev_wait_release(pointer);
         expect_touch_page(DRINK_UI_CONTROLS);
         drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
@@ -622,33 +740,39 @@ static void press(lv_event_t *event)
  * @brief Start the repeat window when a consumed touch is lifted.
  * @param[in] event LVGL press-lost event emitted by the wait-for-release path.
  */
-static void expand_release(lv_event_t *event)
+static void controls_repeat_release(lv_event_t *event)
 {
     (void)event;
-    if (!expand_repeat.awaiting_release) return;
-    expand_repeat.awaiting_release = false;
-    expand_repeat.until_us = esp_timer_get_time() + EXPAND_REPEAT_US;
+    if (!controls_repeat.awaiting_release) return;
+    controls_repeat.awaiting_release = false;
+    controls_repeat.until_us = esp_timer_get_time() + CONTROLS_REPEAT_US;
 }
 
 /**
- * @brief Consume a repeat press near the point that expanded the controls.
- * @param[in] event LVGL pressed event on the controls background or confirm button.
+ * @brief Consume a repeat press near the touch that opened the controls.
+ * @param[in] event LVGL pressed event on the background, confirm button, or history tile.
  */
-static void guard_expand_repeat(lv_event_t *event)
+static void guard_controls_repeat(lv_event_t *event)
 {
-    (void)event;
     if (flow.page != DRINK_UI_CONTROLS || visible != DRINK_UI_CONTROLS ||
-        esp_timer_get_time() >= expand_repeat.until_us) return;
+        touch_down.target != lv_event_get_current_target(event) ||
+        esp_timer_get_time() >= controls_repeat.until_us) return;
 
-    lv_indev_t *pointer = lv_indev_get_act();
-    lv_point_t point;
-    lv_indev_get_point(pointer, &point);
-    int32_t dx = (int32_t)point.x - expand_repeat.origin.x;
-    int32_t dy = (int32_t)point.y - expand_repeat.origin.y;
-    if (dx * dx + dy * dy > EXPAND_REPEAT_RADIUS_PX * EXPAND_REPEAT_RADIUS_PX) return;
+    int32_t dx = (int32_t)touch_down.origin.x - controls_repeat.origin.x;
+    int32_t dy = (int32_t)touch_down.origin.y - controls_repeat.origin.y;
+    if (dx * dx + dy * dy > CONTROLS_REPEAT_RADIUS_PX * CONTROLS_REPEAT_RADIUS_PX) return;
 
-    expand_repeat.awaiting_release = true;
-    lv_indev_wait_release(pointer);
+    controls_repeat.awaiting_release = true;
+    lv_indev_wait_release(lv_indev_get_act());
+}
+
+/**
+ * @brief Discard a held touch as soon as it moves outside tap limits.
+ * @param[in] event LVGL pressing event on a guarded control.
+ */
+static void reject_touch_drag(lv_event_t *event)
+{
+    if (!is_stationary_touch(event)) lv_indev_wait_release(lv_indev_get_act());
 }
 
 /**
@@ -727,6 +851,9 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, int x, int y, int wi
     lv_obj_set_size(obj, width, height);
     apply_button_style(obj, primary);
     lv_obj_add_event_cb(obj, press, LV_EVENT_PRESSED, NULL);
+    if (requires_stationary_touch(control)) {
+        lv_obj_add_event_cb(obj, reject_touch_drag, LV_EVENT_PRESSING, NULL);
+    }
     lv_obj_add_event_cb(obj, click_control, LV_EVENT_SHORT_CLICKED, (void *)control);
     lv_obj_center(label(obj, text, 0, 0, width, NULL));
     return obj;
@@ -764,33 +891,206 @@ static void create_home(void)
     lv_obj_set_style_text_color(home->message, lv_color_hex(COLOR_PRIMARY), 0);
     home->actor = gudu_create(home->root, 48, 98, 144, &home->pose);
     home->time = label(home->root, "--:--", 0, 252, 240, NULL);
-    lv_obj_add_event_cb(home->root, expand_release, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(home->root, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
 
     screen_t *controls = &screens[DRINK_UI_CONTROLS];
     make_screen(DRINK_UI_CONTROLS);
     controls->calendar = label(controls->root, "待校时", 8, 17, 152, NULL);
-    controls->actor = gudu_create(controls->root, 64, 29, 112, &controls->pose);
+    controls->actor = gudu_create(controls->root, 64, 20, 112, &controls->pose);
     button(controls->root, "设置", 170, 11, 58, 42, UI_OPEN_SETTINGS, false);
-    controls->time = label(controls->root, "--:--", 0, 124, 240, &drink_font_clock);
-    today_count = label(controls->root, "", 4, 168, 232, NULL);
-    today_amount = label(controls->root, "", 4, 191, 232, NULL);
-    today_goal = label(controls->root, "", 4, 214, 232, NULL);
-    today_bar = lv_bar_create(controls->root);
+    controls->time = label(controls->root, "--:--", 0, 112, 240, &drink_font_clock);
+    history_entry = button(controls->root, "近七日 >", 8, 153, 224, 103, UI_OPEN_HISTORY, false);
+    lv_obj_t *caption = lv_obj_get_child(history_entry, 0);
+    lv_obj_align(caption, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_text_color(caption, lv_color_hex(COLOR_PRIMARY), 0);
+    today_count = label(history_entry, "", 0, 22, 224, NULL);
+    today_amount = label(history_entry, "", 0, 42, 224, NULL);
+    today_goal = label(history_entry, "", 0, 62, 224, NULL);
+    today_bar = lv_bar_create(history_entry);
     lv_obj_remove_style_all(today_bar);
-    lv_obj_set_pos(today_bar, 26, 240);
-    lv_obj_set_size(today_bar, 188, 5);
+    lv_obj_set_pos(today_bar, 24, 92);
+    lv_obj_set_size(today_bar, 176, 5);
     lv_obj_set_style_bg_opa(today_bar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(today_bar, lv_color_hex(COLOR_BUTTON), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(today_bar, lv_color_hex(0xB6D9E6), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(today_bar, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(today_bar, lv_color_hex(COLOR_PRIMARY), LV_PART_INDICATOR);
     lv_obj_add_flag(today_bar, LV_OBJ_FLAG_HIDDEN);
-    controls->status = label(controls->root, "", 0, 237, 240, NULL);
+    controls->status = label(history_entry, "", 0, 81, 224, NULL);
     lv_obj_t *confirm = button(controls->root, "已喝水", 16, 264, 208, 43, UI_CONFIRM, true);
-    lv_obj_add_event_cb(controls->root, guard_expand_repeat, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(controls->root, expand_release, LV_EVENT_PRESS_LOST, NULL);
-    lv_obj_add_event_cb(confirm, guard_expand_repeat, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(confirm, expand_release, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(controls->root, guard_controls_repeat, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(controls->root, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(confirm, guard_controls_repeat, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(confirm, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(history_entry, guard_controls_repeat, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(history_entry, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
     home->mode = label(home->root, "", 0, 9, 240, NULL);
+}
+
+/** @brief Create the daily history view and its fixed-size touch targets. */
+static void create_history(void)
+{
+    lv_obj_t *root = make_screen(DRINK_UI_HISTORY);
+    button(root, "返回", 12, 8, 54, 40, UI_HISTORY_BACK, false);
+    label(root, "七日饮水", 66, 16, 80, NULL);
+    history_view.pending = label(root, "", 145, 16, 91, NULL);
+    history_view.older = button(root, "<", 12, 51, 48, 41, UI_HISTORY_OLDER, false);
+    history_view.newer = button(root, ">", 180, 51, 48, 41, UI_HISTORY_NEWER, false);
+    history_view.date = label(root, "", 61, 59, 118, NULL);
+    history_view.count = label(root, "", 8, 92, 224, NULL);
+    history_view.amount = label(root, "", 8, 114, 224, NULL);
+    history_view.coverage = label(root, "", 6, 136, 228, NULL);
+    lv_obj_set_style_text_color(history_view.coverage, lv_color_hex(COLOR_PRIMARY), 0);
+    for (unsigned i = 0; i < DIAG_HISTORY_ROWS; ++i) {
+        history_view.rows[i] = button(root, "", 12, 163 + i * 38, 216, 34, UI_HISTORY_ROW + i, false);
+    }
+    history_view.previous = button(root, "上一页", 12, 280, 62, 34, UI_HISTORY_PREVIOUS, false);
+    history_view.page_button = button(root, "刷新", 79, 280, 82, 34, UI_HISTORY_REFRESH, false);
+    history_view.range = label(root, "", 79, 286, 82, NULL);
+    history_view.next = button(root, "下一页", 166, 280, 62, 34, UI_HISTORY_NEXT, false);
+}
+
+/** @brief Create the single-record amount editor using the serving shortcuts. */
+static void create_history_editor(void)
+{
+    lv_obj_t *root = make_screen(DRINK_UI_HISTORY_EDIT);
+    history_view.edit_back = button(root, "返回", 12, 8, 54, 40, UI_HISTORY_EDIT_BACK, false);
+    label(root, "修正单次量", 67, 16, 160, NULL);
+    history_view.edit_date = label(root, "", 12, 65, 216, NULL);
+    history_view.minus = button(root, "-25", 12, 104, 52, 48, UI_HISTORY_MINUS, false);
+    history_view.plus = button(root, "+25", 176, 104, 52, 48, UI_HISTORY_PLUS, false);
+    history_view.edit_value = label(root, "", 65, 116, 110, NULL);
+    static const char *const captions[] = {"100", "150", "250", "未知"};
+    for (unsigned i = 0; i < 4; ++i) {
+        history_view.presets[i] = button(root, captions[i], 12 + i * 55, 168, 51, 44,
+                                         UI_HISTORY_PRESET + i, false);
+    }
+    screens[DRINK_UI_HISTORY_EDIT].status = label(root, "", 8, 232, 224, NULL);
+    history_view.save = button(root, "保存", 16, 264, 208, 43, UI_HISTORY_SAVE, true);
+}
+
+/**
+ * @brief Compare local natural dates without comparing structure padding.
+ * @param[in] a First date.
+ * @param[in] b Second date.
+ * @return True when the calendar fields match.
+ */
+static bool same_date(drink_local_date_t a, drink_local_date_t b)
+{
+    return a.year == b.year && a.month == b.month && a.day == b.day;
+}
+
+/**
+ * @brief Queue one history request, keeping its identity until the matching response.
+ * @param[in] request Date, page index and optional original event details.
+ * @param[in] saving True to replace one amount.
+ * @param[in] now_us Current monotonic microseconds.
+ */
+static void send_history(diag_history_request_t request, bool saving, int64_t now_us)
+{
+    if (++sequence == 0) ++sequence;
+    diag_event_t event = {
+        .kind = saving ? DIAG_EVENT_HISTORY_CORRECT : DIAG_EVENT_HISTORY_READ,
+        .sequence = sequence,
+        .sent_us = now_us,
+        .history = request,
+    };
+    const char **hint = saving ? &history_ui.edit_hint : &history_ui.list_hint;
+    if (xQueueSend(diag_events, &event, 0) != pdTRUE) {
+        *hint = "操作繁忙，请重试";
+        return;
+    }
+    *hint = "";
+    history_ui.pending = sequence;
+    history_ui.saving = saving;
+}
+
+/**
+ * @brief Handle history operations using the currently acknowledged page and edit draft.
+ * @param[in] control Identifier of the tapped control.
+ * @param[in] now_us Monotonic input time in microseconds.
+ */
+static void click_history(uintptr_t control, int64_t now_us)
+{
+    if (latest.short_mode) return;
+    int64_t now_ms = now_us / 1000;
+    if (control == UI_OPEN_HISTORY) {
+        if (controls_repeat.awaiting_release || confirmation_guard.pending) return;
+        memset(&history_ui, 0, sizeof(history_ui));
+        history_ui.page.status = DIAG_HISTORY_UNAVAILABLE;
+        history_ui.list_hint = "";
+        history_ui.edit_hint = "";
+        expect_touch_page(DRINK_UI_HISTORY);
+        drink_ui_open(&flow, DRINK_UI_HISTORY, now_ms);
+        send_history((diag_history_request_t){0}, false, now_us);
+        return;
+    }
+    if (control == UI_HISTORY_BACK) {
+        history_ui.pending = 0;
+        expect_touch_page(DRINK_UI_CONTROLS);
+        drink_ui_open(&flow, DRINK_UI_CONTROLS, now_ms);
+        return;
+    }
+    if (history_ui.pending) return;
+    diag_history_page_t *page = &history_ui.page;
+    if (control == UI_HISTORY_EDIT_BACK) {
+        expect_touch_page(DRINK_UI_HISTORY);
+        drink_ui_open(&flow, DRINK_UI_HISTORY, now_ms);
+        send_history((diag_history_request_t){ .date = page->date, .first = page->first }, false, now_us);
+        return;
+    }
+    if (control >= UI_HISTORY_ROW && control < UI_HISTORY_ROW + page->row_count &&
+        page->status == DIAG_HISTORY_READY) {
+        const diag_history_row_t *row = &page->rows[control - UI_HISTORY_ROW];
+        history_ui.draft = (diag_history_request_t){
+            .date = page->date, .id = row->id, .first = page->first,
+            .original_ml = row->amount_ml, .amount_ml = row->amount_ml,
+        };
+        history_ui.hour = row->hour;
+        history_ui.minute = row->minute;
+        history_ui.saved = history_ui.stale = false;
+        history_ui.edit_hint = "";
+        expect_touch_page(DRINK_UI_HISTORY_EDIT);
+        drink_ui_open(&flow, DRINK_UI_HISTORY_EDIT, now_ms);
+        return;
+    }
+    if (flow.page == DRINK_UI_HISTORY) {
+        diag_history_request_t query = { .date = page->date, .first = page->first };
+        if (control == UI_HISTORY_OLDER && page->day_index + 1 < page->days) {
+            query.day_step = 1;
+            query.first = 0;
+        } else if (control == UI_HISTORY_NEWER && page->day_index != 0) {
+            query.day_step = -1;
+            query.first = 0;
+        } else if (control == UI_HISTORY_PREVIOUS && page->first >= DIAG_HISTORY_ROWS) {
+            query.first -= DIAG_HISTORY_ROWS;
+        } else if (control == UI_HISTORY_NEXT && page->first + page->row_count < page->day.detail_count) {
+            query.first += DIAG_HISTORY_ROWS;
+        } else if (control != UI_HISTORY_REFRESH) {
+            return;
+        }
+        send_history(query, false, now_us);
+        return;
+    }
+    if (history_ui.stale) return;
+    diag_history_request_t *draft_amount = &history_ui.draft;
+    uint16_t amount = draft_amount->amount_ml;
+    if (control == UI_HISTORY_SAVE) {
+        if (amount != draft_amount->original_ml) send_history(*draft_amount, true, now_us);
+        return;
+    }
+    if (control == UI_HISTORY_MINUS && amount) {
+        amount = (uint16_t)((amount - 1) / DRINK_AMOUNT_STEP_ML * DRINK_AMOUNT_STEP_ML);
+        if (amount > DRINK_AMOUNT_MAX_ML) amount = DRINK_AMOUNT_MAX_ML;
+    } else if (control == UI_HISTORY_PLUS && amount < DRINK_AMOUNT_MAX_ML) {
+        amount = (uint16_t)((amount / DRINK_AMOUNT_STEP_ML + 1) * DRINK_AMOUNT_STEP_ML);
+    } else if (control >= UI_HISTORY_PRESET && control < UI_HISTORY_PRESET + 4) {
+        amount = intake_presets[1][control - UI_HISTORY_PRESET];
+    }
+    if (amount != draft_amount->amount_ml) {
+        draft_amount->amount_ml = amount;
+        history_ui.saved = false;
+        history_ui.edit_hint = "";
+    }
 }
 
 /**
@@ -993,6 +1293,40 @@ static void prepare_settings_subpage(drink_ui_page_t page)
 }
 
 /**
+ * @brief Apply only the App response belonging to the current history request.
+ * @param[in] page Most recent App history response.
+ */
+static void apply_history_response(const diag_history_page_t *page)
+{
+    if (!history_ui.pending || page->sequence != history_ui.pending) return;
+    history_ui.pending = 0;
+    history_ui.page = *page;
+    if (visible == DRINK_UI_HISTORY || visible == DRINK_UI_HISTORY_EDIT) {
+        lv_indev_t *pointer = lv_indev_get_next(NULL);
+        if (pointer && pointer->proc.state == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(pointer);
+    }
+    if (!history_ui.saving) return;
+    history_ui.saving = false;
+    switch (page->edit) {
+    case DIAG_HISTORY_EDIT_SAVED:
+        history_ui.saved = true;
+        history_ui.draft.original_ml = history_ui.draft.amount_ml;
+        history_ui.edit_hint = "";
+        break;
+    case DIAG_HISTORY_EDIT_STALE:
+        history_ui.stale = true;
+        history_ui.edit_hint = "记录已变动，请返回";
+        break;
+    case DIAG_HISTORY_EDIT_UNVERIFIED:
+        history_ui.edit_hint = "保存未确认，请重试";
+        break;
+    default:
+        history_ui.edit_hint = "保存失败，请重试";
+        break;
+    }
+}
+
+/**
  * @brief Refresh clocks and apply retained App acknowledgements.
  * @param[in] received Latest full snapshot from the App queue.
  * @param[in] now_us Monotonic time in microseconds.
@@ -1020,6 +1354,7 @@ static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
 
     drink_ui_sync(&flow, mode_changed ? &empty : &latest.drink, &received->drink, now_ms);
     latest = *received;
+    apply_history_response(&latest.history);
     if (clock_pending == latest.clock_sequence) {
         clock_pending = 0;
         clock_confirm_pending = false;
@@ -1165,15 +1500,36 @@ static void show_page(lv_indev_t *pointer)
     if (visible == flow.page) return;
     if (pointer->proc.state == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(pointer);
     drink_ui_page_t previous = visible;
-    if (previous != DRINK_UI_HOME || flow.page != DRINK_UI_CONTROLS) {
-        expand_repeat.awaiting_release = false;
-        expand_repeat.until_us = 0;
+    if (flow.page != DRINK_UI_CONTROLS) {
+        controls_repeat.awaiting_release = false;
+        controls_repeat.until_us = 0;
+        controls_repeat.confirm_after_us = 0;
     }
     bool stress_switch = stress.active && flow.page != DRINK_UI_REMINDER;
+    if (previous == DRINK_UI_HISTORY || previous == DRINK_UI_HISTORY_EDIT) {
+        /* Switch off the old root before allocating its replacement in the LVGL pool. */
+        lv_obj_t *fallback = screens[flow.page].root;
+        lv_scr_load(fallback ? fallback : screens[DRINK_UI_CONTROLS].root);
+        lv_obj_del(screens[previous].root);
+        screens[previous] = (screen_t){0};
+        if (flow.page == DRINK_UI_HOME) history_ui.pending = 0;
+    }
+    if (flow.page == DRINK_UI_HISTORY || flow.page == DRINK_UI_HISTORY_EDIT) {
+        prepare_settings_subpage(flow.page);
+        if (flow.page == DRINK_UI_HISTORY) {
+            create_history();
+            if ((previous == DRINK_UI_CONFIRMED || previous == DRINK_UI_SNOOZED) && !history_ui.pending) {
+                send_history((diag_history_request_t){ .date = history_ui.page.date, .first = history_ui.page.first },
+                             false, esp_timer_get_time());
+            }
+        } else {
+            create_history_editor();
+        }
+    }
     visible = flow.page;
     lv_scr_load(screens[visible].root);
     int64_t page_us = esp_timer_get_time();
-    if (previous >= DRINK_UI_CONFIRMED) report_motion(previous);
+    if (previous == DRINK_UI_CONFIRMED || previous == DRINK_UI_SNOOZED) report_motion(previous);
     bool touch_switch = !stress_switch && touch_destination == visible && touch_input_us > 0 &&
                         page_us - touch_input_us < 1000000;
     bool committed = confirm_committed && visible == DRINK_UI_CONFIRMED;
@@ -1266,10 +1622,154 @@ static void set_changed_text(lv_obj_t *view, const char *text)
 }
 
 /**
+ * @brief Reflect whether a history control is currently usable.
+ * @param[in,out] obj History button.
+ * @param[in] enabled True when the current response allows the operation.
+ */
+static void enable_history_button(lv_obj_t *obj, bool enabled)
+{
+    if (enabled) lv_obj_clear_state(obj, LV_STATE_DISABLED);
+    else lv_obj_add_state(obj, LV_STATE_DISABLED);
+    bool showing_save_feedback = visible == DRINK_UI_HISTORY_EDIT && obj == history_view.save &&
+                                (history_ui.saving || history_ui.saved);
+    lv_opa_t opacity = enabled || showing_save_feedback ? LV_OPA_COVER : LV_OPA_50;
+    if (lv_obj_get_style_opa(obj, LV_PART_MAIN) != opacity) lv_obj_set_style_opa(obj, opacity, LV_PART_MAIN);
+}
+
+/**
+ * @brief Render the selected date, aggregates, and at most three editable details.
+ * @param[in] now_ms Monotonic time of this UI update.
+ */
+static void update_history_page(int64_t now_ms)
+{
+    const diag_history_page_t *page = &history_ui.page;
+    drink_local_date_t today = {0};
+    drink_clock_local_date(&latest.clock, &today);
+    bool date_changed = page->sequence && !same_date(today, page->today);
+    if (date_changed && !history_ui.pending && history_ui.list_hint[0] == '\0') {
+        send_history((diag_history_request_t){ .date = page->date, .first = page->first }, false, now_ms * 1000);
+    }
+    bool loading = history_ui.pending != 0;
+    bool ready = !loading && !date_changed && page->status == DIAG_HISTORY_READY;
+    bool navigable = !loading && !date_changed && page->days != 0;
+    char text[64];
+    if (latest.pending_count) {
+        snprintf(text, sizeof(text), "%u 待核对", latest.pending_count);
+        set_changed_text(history_view.pending, text);
+    } else {
+        set_static_text(history_view.pending, "");
+    }
+    if (page->days && !date_changed) {
+        snprintf(text, sizeof(text), "%04u/%02u/%02u", (unsigned)page->date.year,
+                 (unsigned)page->date.month, (unsigned)page->date.day);
+        set_changed_text(history_view.date, text);
+    } else {
+        set_static_text(history_view.date, latest.clock.valid ? "" : "待校时");
+    }
+
+    const char *coverage = "";
+    if (!ready) {
+        static const char *const status[] = {
+            [DIAG_HISTORY_READY] = "",
+            [DIAG_HISTORY_UNDATED] = "校时后可按日期查看",
+            [DIAG_HISTORY_UNAVAILABLE] = "记录暂不可用",
+            [DIAG_HISTORY_OUTSIDE_WINDOW] = "日期超出七日范围",
+            [DIAG_HISTORY_EXPIRED] = "这天的记录已清理",
+            [DIAG_HISTORY_DIAGNOSTIC] = "10 秒测试",
+        };
+        set_static_text(history_view.count, loading ? "读取中" : status[page->status]);
+        set_static_text(history_view.amount, "");
+    } else {
+        snprintf(text, sizeof(text), "全日 %lu 次", (unsigned long)page->day.count);
+        set_changed_text(history_view.count, text);
+        if (page->day.count == 0) {
+            set_static_text(history_view.amount, "当天无记录");
+        } else if (page->day.measured_count == 0) {
+            set_static_text(history_view.amount, "水量未知");
+        } else {
+            bool mixed = page->day.measured_count < page->day.count;
+            snprintf(text, sizeof(text), mixed ? "已知约 %llu mL" : "约 %llu mL",
+                     (unsigned long long)page->day.total_ml);
+            set_changed_text(history_view.amount, text);
+        }
+        if (page->day.detail_count) {
+            coverage = page->day.count > page->day.detail_count ? "仅最近 12 条明细" : "点明细可修正水量";
+        }
+    }
+    set_static_text(history_view.coverage, history_ui.list_hint[0] ? history_ui.list_hint : coverage);
+    for (unsigned i = 0; i < DIAG_HISTORY_ROWS; ++i) {
+        lv_obj_t *button_obj = history_view.rows[i];
+        if (!ready || i >= page->row_count) {
+            lv_obj_add_flag(button_obj, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(button_obj, LV_OBJ_FLAG_HIDDEN);
+        const diag_history_row_t *row = &page->rows[i];
+        const char *approx = row->inferred ? "约 " : "";
+        if (row->amount_ml) {
+            snprintf(text, sizeof(text), "%s%02u:%02u     %u mL  >", approx,
+                     (unsigned)row->hour, (unsigned)row->minute, (unsigned)row->amount_ml);
+        } else {
+            snprintf(text, sizeof(text), "%s%02u:%02u     水量未知  >", approx,
+                     (unsigned)row->hour, (unsigned)row->minute);
+        }
+        set_changed_text(lv_obj_get_child(button_obj, 0), text);
+    }
+    enable_history_button(history_view.older, navigable && page->day_index + 1 < page->days);
+    enable_history_button(history_view.newer, navigable && page->day_index > 0);
+    enable_history_button(history_view.previous, ready && page->first > 0);
+    enable_history_button(history_view.next, ready && page->first + page->row_count < page->day.detail_count);
+    if (ready && page->row_count && history_ui.list_hint[0] == '\0') {
+        snprintf(text, sizeof(text), "%u-%u / %u", page->first + 1U, page->first + (unsigned)page->row_count,
+                 (unsigned)page->day.detail_count);
+        set_changed_text(history_view.range, text);
+        lv_obj_clear_flag(history_view.range, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(history_view.page_button, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(history_view.range, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(history_view.page_button, LV_OBJ_FLAG_HIDDEN);
+    }
+    enable_history_button(history_view.page_button, !loading);
+}
+
+/** @brief Render the current amount draft and acknowledge only a matching save result. */
+static void update_history_editor(void)
+{
+    const diag_history_request_t *edit = &history_ui.draft;
+    bool pending = history_ui.pending != 0;
+    bool dirty = edit->original_ml != edit->amount_ml;
+    bool editable = !pending && !history_ui.stale;
+    char text[48];
+    snprintf(text, sizeof(text), "%04u/%02u/%02u  %02u:%02u", (unsigned)edit->date.year, (unsigned)edit->date.month,
+             (unsigned)edit->date.day, (unsigned)history_ui.hour, (unsigned)history_ui.minute);
+    set_changed_text(history_view.edit_date, text);
+    if (edit->amount_ml) {
+        snprintf(text, sizeof(text), "%u mL", (unsigned)edit->amount_ml);
+        set_changed_text(history_view.edit_value, text);
+    } else {
+        set_static_text(history_view.edit_value, "水量未知");
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        lv_obj_t *preset = history_view.presets[i];
+        if (intake_presets[1][i] == edit->amount_ml) lv_obj_add_state(preset, LV_STATE_CHECKED);
+        else lv_obj_clear_state(preset, LV_STATE_CHECKED);
+        enable_history_button(preset, editable);
+    }
+    enable_history_button(history_view.minus, editable && edit->amount_ml > 0);
+    enable_history_button(history_view.plus, editable && edit->amount_ml < DRINK_AMOUNT_MAX_ML);
+    enable_history_button(history_view.edit_back, !pending);
+    enable_history_button(history_view.save, editable && dirty);
+    set_static_text(lv_obj_get_child(history_view.edit_back, 0), dirty ? "取消" : "返回");
+    set_static_text(lv_obj_get_child(history_view.save, 0), pending ? "保存中" : history_ui.saved ? "已保存" : "保存");
+    set_static_text(screens[DRINK_UI_HISTORY_EDIT].status, history_ui.edit_hint);
+}
+
+/**
  * @brief Render dated aggregates without substituting diagnostic or uptime counters.
  */
 static void update_today(void)
 {
+    set_static_text(lv_obj_get_child(history_entry, 0), latest.short_mode ? "" : "近七日 >");
     const drink_intake_today_t *today = &latest.today;
     bool ready = !latest.short_mode && latest.clock.valid && today->status == DRINK_INTAKE_TODAY_READY;
     if (!ready) {
@@ -1360,6 +1860,12 @@ static void update_text(int64_t now_ms)
     case DRINK_UI_CLOCK:
         update_clock_page(now_ms);
         break;
+    case DRINK_UI_HISTORY:
+        update_history_page(now_ms);
+        break;
+    case DRINK_UI_HISTORY_EDIT:
+        update_history_editor();
+        break;
     case DRINK_UI_DIAGNOSTIC:
         update_diagnostic_metrics(now_ms);
         break;
@@ -1437,7 +1943,7 @@ static bool animate(int64_t now_ms)
     if (changed && stage != MOTION_NONE) {
         lvgl_probe_mark((lvgl_probe_mark_t){.motion = stage, .motion_start_ms = feedback_start_ms()});
     }
-    return changed && visible >= DRINK_UI_CONFIRMED;
+    return changed && (visible == DRINK_UI_CONFIRMED || visible == DRINK_UI_SNOOZED);
 }
 
 /**
@@ -1516,7 +2022,7 @@ void drink_ui_task(void *arg)
         int64_t now_us = esp_timer_get_time();
         int64_t now_ms = now_us / 1000;
         if (has_snapshot) apply_snapshot(&received, now_us);
-        drink_ui_tick(&flow, &latest.drink, now_ms, save_pending || intake_pending);
+        drink_ui_tick(&flow, &latest.drink, now_ms, save_pending || intake_pending || history_ui.saving);
         run_stress(now_ms);
         bool page_changed = visible != flow.page;
         show_page(pointer);
@@ -1528,7 +2034,7 @@ void drink_ui_task(void *arg)
         if (page_changed || now_ms >= next_frame) {
             bool needs_feedback_refresh = animate(now_ms);
             if (needs_feedback_refresh) lv_timer_ready(lv_disp_get_default()->refr_timer);
-            if (visible >= DRINK_UI_CONFIRMED) {
+            if (visible == DRINK_UI_CONFIRMED || visible == DRINK_UI_SNOOZED) {
                 // Align to the App action so the sampled pose reaches the motion apex.
                 next_frame = now_ms + MOTION_PERIOD_MS - (now_ms - feedback_start_ms()) % MOTION_PERIOD_MS;
             } else {
