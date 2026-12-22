@@ -10,6 +10,7 @@
 #include "diag_comm.h"
 #include "drink_clock_ble.h"
 #include "drink_confirmation.h"
+#include "drink_power_board.h"
 #include "drink_rtc.h"
 #include "drink_timer_store.h"
 #include "host_sdk.h"
@@ -75,8 +76,12 @@ typedef struct {
     bool fail_clock_read;
     bool set_history_fault;
     bool persist_on_error;
+    bool shutdown_enabled;
+    bool key_pressed;
     write_kind_t history_fault;
     esp_err_t write_error;
+    unsigned queued_ms;
+    drink_power_sample_t power;
     drink_datetime_t calendar;
     diag_event_t event;
 } scripted_step_t;
@@ -167,6 +172,81 @@ static int64_t clock_us;
 static diag_snapshot_t snapshots[SNAPSHOT_LIMIT];
 static unsigned timer_writes_by_snapshot[SNAPSHOT_LIMIT];
 static jmp_buf stop_task;
+
+static struct {
+    drink_power_sample_t sample;
+    bool shutdown_enabled;
+    bool key_pressed;
+    bool released;
+    unsigned release_count;
+    unsigned restore_count;
+} power_fixture;
+
+/** @brief Keep fixture measurements independent from ADC initialization. */
+void drink_power_adc_init(void) {}
+
+/**
+ * @brief Inject a calibrated or failed voltage sample.
+ * @return The sample for the current script step.
+ */
+drink_power_measurement_t drink_power_board_measure(void)
+{
+    return (drink_power_measurement_t){ .sample = power_fixture.sample };
+}
+
+/**
+ * @brief Inject the manual latch-release build option.
+ * @return Whether the current step permits manual power-off.
+ */
+bool drink_power_board_shutdown_enabled(void)
+{
+    return power_fixture.shutdown_enabled;
+}
+
+/**
+ * @brief Verify the timer and confirmation state at the moment of latch release.
+ * @return False when the physical button has been pressed again.
+ */
+bool drink_power_board_release(void)
+{
+    assert(power_fixture.shutdown_enabled && flash.has_timer && !power_fixture.released);
+    assert(flash.blobs[INTENT_INDEX].size == 0 && flash.staged_key == STAGE_NONE);
+    if (power_fixture.key_pressed) return false;
+    power_fixture.released = true;
+    ++power_fixture.release_count;
+    return true;
+}
+
+/**
+ * @brief Verify the timer is durable before a second-undervoltage latch cut.
+ * @return True after the fixture records the cut.
+ */
+bool drink_power_board_cut(void)
+{
+    assert(flash.has_timer && !power_fixture.released);
+    assert(flash.blobs[INTENT_INDEX].size == 0 && flash.staged_key == STAGE_NONE);
+    power_fixture.released = true;
+    ++power_fixture.release_count;
+    return true;
+}
+
+/** @brief Verify latch restoration when the fixture stays powered. */
+void drink_power_board_restore(void)
+{
+    assert(power_fixture.released);
+    power_fixture.released = false;
+    ++power_fixture.restore_count;
+}
+
+/**
+ * @brief Simulate the controlled shutdown hold trial while external power persists.
+ * @param[in] ticks Delay in fixture scheduler ticks.
+ */
+void vTaskDelay(TickType_t ticks)
+{
+    assert(power_fixture.released && ticks == pdMS_TO_TICKS(350));
+    clock_us += (int64_t)ticks * portTICK_PERIOD_MS * 1000;
+}
 
 /** @brief Simulate NVS initialization.
  * @return Injected status.
@@ -481,12 +561,15 @@ int xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
     }
     clock_fixture.offer = timeline[step].offer_clock;
     clock_fixture.fail_read = timeline[step].fail_clock_read;
+    power_fixture.sample = timeline[step].power;
+    power_fixture.shutdown_enabled = timeline[step].shutdown_enabled;
+    power_fixture.key_pressed = timeline[step].key_pressed;
     if (drink_datetime_valid(timeline[step].calendar)) {
         clock_fixture.trusted = true;
         clock_fixture.value = timeline[step].calendar;
     }
     *(diag_event_t *)item = timeline[step].event;
-    ((diag_event_t *)item)->sent_us = clock_us;
+    ((diag_event_t *)item)->sent_us = clock_us - timeline[step].queued_ms * INT64_C(1000);
     return timeline[step++].timeout ? 0 : pdTRUE;
 }
 
@@ -1381,6 +1464,66 @@ static void app_history_pages_and_corrections(void)
     assert(snapshots[2].pending_count == 1);
 }
 
+/** @brief Keep App writes live through low voltage and faults, and validate long-press shutdown gates. */
+static void app_power_and_shutdown(void)
+{
+    static const drink_power_sample_t critical = { DRINK_POWER_VALID, DRINK_POWER_SOURCE_UNKNOWN, 2900 };
+    const scripted_step_t actions[] = {
+        { .seconds = 1, .timeout = true, .power = critical },
+        { .seconds = 2, .timeout = true, .power = critical },
+        { .seconds = 3, .timeout = true, .power = critical },
+        { .seconds = 4, .timeout = true, .power = critical },
+        { .seconds = 5, .timeout = true, .power = critical },
+        { .seconds = 6, .timeout = true, .power = critical },
+        { .seconds = 7, .timeout = true, .power = critical },
+        { .seconds = 8, .power = critical,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 1 } },
+        { .seconds = 9, .power = critical,
+          .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 2, .intake = {3000, 250} } },
+        { .seconds = 10, .power = critical,
+          .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 3, .round = 1 } },
+        { .seconds = 11, .power = critical, .shutdown_enabled = true,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 4 } },
+        { .seconds = 12, .timeout = true, .power = { .quality = DRINK_POWER_NO_CALIBRATION } },
+        { .seconds = 13, .timeout = true, .power = { DRINK_POWER_VALID, DRINK_POWER_SOURCE_NO_BATTERY, 4100 } },
+        { .seconds = 14, .timeout = true, .power = { DRINK_POWER_VALID, DRINK_POWER_SOURCE_EXTERNAL, 4100 } },
+        { .seconds = 15, .shutdown_enabled = true, .write_error = ESP_FAIL,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 5 } },
+        { .seconds = 16, .shutdown_enabled = true, .queued_ms = 1501,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 6 } },
+        { .seconds = 17, .shutdown_enabled = true, .key_pressed = true,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 7 } },
+        { .seconds = 18, .shutdown_enabled = true,
+          .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 8 } },
+        { .seconds = 19, .power = { .quality = DRINK_POWER_READ_ERROR },
+          .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 9, .settings = {60, DRINK_STYLE_BRIEF} } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    power_fixture.sample = critical;
+    run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+    assert(snapshots[7].power.level == DRINK_POWER_CRITICAL);
+    assert(snapshots[8].shutdown_result == DIAG_SHUTDOWN_DISABLED);
+    assert(snapshots[9].intake_save_result == DRINK_INTAKE_SAVED && flash.intake_writes == 1);
+    assert(snapshots[11].shutdown_result == DIAG_SHUTDOWN_BUSY && snapshots[11].shutdown_sequence == 4);
+    assert(snapshots[12].power.quality == DRINK_POWER_NO_CALIBRATION);
+    assert(snapshots[13].power.quality == DRINK_POWER_NO_BATTERY);
+    assert(snapshots[14].has_confirm_result && snapshots[14].confirm_sequence == 3);
+    assert(snapshots[14].drink.confirmed_count == 1);
+    assert(snapshots[15].shutdown_result == DIAG_SHUTDOWN_STORAGE_ERROR);
+    assert(snapshots[16].shutdown_result == DIAG_SHUTDOWN_STALE);
+    assert(snapshots[17].shutdown_result == DIAG_SHUTDOWN_RELEASE_ERROR);
+    assert(snapshots[18].shutdown_result == DIAG_SHUTDOWN_STILL_POWERED);
+    assert(power_fixture.release_count == 1 && power_fixture.restore_count == 1);
+    assert(snapshots[19].save_result == DRINK_SETTINGS_SAVED && snapshots[19].power.quality == DRINK_POWER_READ_ERROR);
+
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    const scripted_step_t reboot[] = {{ .seconds = 1, .timeout = true }};
+    run_app_timeline(reboot, sizeof(reboot) / sizeof(reboot[0]));
+    assert(snapshots[1].pending_count == 1 && snapshots[0].intake.amount_ml == 250);
+    assert(snapshots[0].settings.style == DRINK_STYLE_BRIEF && snapshots[0].drink.next_reminder_ms == 3592000);
+}
+
 /** @brief Run the host persistence and App integration suites.
  * @return Zero after all assertions pass.
  */
@@ -1403,6 +1546,7 @@ int main(void)
     intake_events();
     app_combined_intake_and_recovery();
     app_history_pages_and_corrections();
+    app_power_and_shutdown();
     puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }

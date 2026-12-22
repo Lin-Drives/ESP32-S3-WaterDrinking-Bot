@@ -14,6 +14,8 @@ idf_component_register(
         "app/drink_fsm.c"
         "app/drink_settings.c"
         "app/drink_intake.c"
+        "app/drink_power.c"
+        "app/drink_power_board.c"
         "app/drink_timer_store.c"
         "ui/drink_ui.c"
         "ui/drink_ui_flow.c"
@@ -24,7 +26,6 @@ idf_component_register(
         "Touch_Driver/esp_lcd_touch/esp_lcd_touch.c"
         "Touch_Driver/CST328.c"
         "LVGL_Driver/LVGL_Driver.c"
-        "PWR_Key/PWR_Key.c"
         "I2C_Driver/I2C_Driver.c"
     INCLUDE_DIRS
         "."
@@ -36,8 +37,7 @@ idf_component_register(
         "Touch_Driver"
         "Touch_Driver/esp_lcd_touch"
         "LVGL_Driver"
-        "PWR_Key"
-    PRIV_REQUIRES bt driver nvs_flash
+    PRIV_REQUIRES bt driver esp_adc nvs_flash
 )
 
 if(CONFIG_GUDU_SPRITES)

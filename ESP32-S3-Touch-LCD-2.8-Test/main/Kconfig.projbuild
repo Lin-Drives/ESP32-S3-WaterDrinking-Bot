@@ -36,4 +36,21 @@ menu "Water reminder"
         help
             Draw the prepared RGB565 alpha sprites from Flash. Disable this option
             to use the geometric character renderer.
+
+    config GUDU_BATTERY_GAIN_PPM
+        int "Battery terminal calibration gain in ppm"
+        range 950000 1050000
+        default 1000000
+        help
+            1000000 uses the nominal 3:1 divider. Adjust only against measured
+            terminal voltage on the target board after ADC eFuse calibration.
+
+    config GUDU_POWER_KEY_SHUTDOWN
+        bool "Enable experimental power-key battery latch release"
+        default n
+        help
+            Enable only for supervised board validation. A long press followed
+            by release requests a durable timer checkpoint before releasing
+            the battery latch. USB may keep the board running. The battery
+            voltage monitor never requests a cut or blocks a storage write.
 endmenu

@@ -9,6 +9,7 @@
 #include "diag_comm.h"
 #include "drink_clock_ble.h"
 #include "drink_confirmation.h"
+#include "drink_power_board.h"
 #include "drink_rtc.h"
 #include "drink_timer_store.h"
 
@@ -17,10 +18,13 @@
 #define FIRST_CONFIRM_WRITE_US INT64_C(80000)
 #define CONFIRM_STAGE_GAP_US INT64_C(20000)
 #define CONFIRM_RETRY_US INT64_C(5000000)
+#define POWER_LOG_SECONDS 30
+#define SHUTDOWN_TRIAL_MS 350
 
 static const char *TAG = "M2.5-app";
 static const char *CLOCK_TAG = "M3.1-clock";
 static const char *RECORD_TAG = "M3.4-record";
+static const char *POWER_TAG = "M4.1-power";
 
 typedef struct {
     drink_confirmation_t transaction;
@@ -596,6 +600,60 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
 }
 
 /**
+ * @brief Sample the battery terminal and log changes or a periodic ADC diagnostic.
+ * @param[in,out] monitor App-owned voltage monitor.
+ * @param[in,out] snapshot Latest complete App view.
+ * @param[in] now_us Monotonic time in microseconds.
+ * @param[in,out] next_log Next periodic log time in uptime seconds.
+ */
+static void sample_power(drink_power_monitor_t *monitor, diag_snapshot_t *snapshot, int64_t now_us,
+                         uint32_t *next_log)
+{
+    drink_power_measurement_t reading = drink_power_board_measure();
+    int64_t elapsed_us = esp_timer_get_time() - now_us;
+    drink_power_view_t next = drink_power_observe(monitor, &drink_power_limits, reading.sample, now_us / 1000);
+    if (snapshot->seconds >= *next_log || next.quality != snapshot->power.quality ||
+        next.level != snapshot->power.level || next.source != snapshot->power.source) {
+        ESP_LOGI(POWER_TAG, "raw=%d adc_mv=%d terminal_mv=%u median_mv=%u quality=%d level=%d "
+                 "source=%d error=%s read_us=%lld", reading.raw, reading.adc_mv,
+                 (unsigned)reading.sample.terminal_mv, (unsigned)next.terminal_mv, next.quality,
+                 next.level, next.source, esp_err_to_name(reading.error), (long long)elapsed_us);
+        *next_log = snapshot->seconds + POWER_LOG_SECONDS;
+    }
+    snapshot->power = next;
+}
+
+/**
+ * @brief Handle an explicit request between App-owned storage operations.
+ * @param[in] snapshot Current App view including the daily timer.
+ * @param[in,out] timer App-owned checkpoint store.
+ * @param[in] records Confirmation transaction and history state.
+ * @param[in] sent_us Monotonic time when UI queued the power key request.
+ * @return The reason the request returned instead of removing power.
+ */
+static diag_shutdown_result_t request_shutdown(const diag_snapshot_t *snapshot, drink_timer_store_t *timer,
+                                               const record_app_t *records, int64_t sent_us)
+{
+    if (!drink_power_board_shutdown_enabled()) return DIAG_SHUTDOWN_DISABLED;
+    int64_t expires_us = sent_us + DRINK_POWER_REQUEST_MS * INT64_C(1000);
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < sent_us || now_us > expires_us) return DIAG_SHUTDOWN_STALE;
+    if (snapshot->short_mode || drink_clock_active(&snapshot->clock_sync) ||
+        records->transaction.stage != DRINK_CONFIRM_IDLE) return DIAG_SHUTDOWN_BUSY;
+    if (records->transaction.history == NULL || records->transaction.boot == 0 ||
+        !drink_timer_save(timer, snapshot->settings.interval_minutes, &snapshot->drink)) {
+        return DIAG_SHUTDOWN_STORAGE_ERROR;
+    }
+    if (esp_timer_get_time() > expires_us) return DIAG_SHUTDOWN_STALE;
+    ESP_LOGI(POWER_TAG, "timer durable, testing latch release");
+    if (!drink_power_board_release()) return DIAG_SHUTDOWN_RELEASE_ERROR;
+    // No App operation or Flash write may run until the latch is restored if power persists.
+    vTaskDelay(pdMS_TO_TICKS(SHUTDOWN_TRIAL_MS));
+    drink_power_board_restore();
+    return DIAG_SHUTDOWN_STILL_POWERED;
+}
+
+/**
  * @brief Process queued events and deadlines, and publish current snapshots.
  * @param[in] arg Unused task argument.
  * @note Runs continuously unless FSM initialization fails.
@@ -607,6 +665,9 @@ void diag_app_task(void *arg)
     drink_confirmation_reopen(&records.transaction);
     records = (record_app_t){0};
     diag_snapshot_t snapshot = {0};
+    drink_power_monitor_t power = {0};
+    uint32_t next_power_log = 0;
+    drink_power_adc_init();
     drink_settings_store_t store;
     drink_settings_load(&store);
     snapshot.settings = store.active;
@@ -641,6 +702,7 @@ void diag_app_task(void *arg)
     int64_t sample_us = read_calendar(&snapshot.clock);
     observe_calendar(&records, &snapshot.clock, sample_us / 1000);
     service_records(&records, &snapshot, &timer_store, &fsm, esp_timer_get_time());
+    sample_power(&power, &snapshot, esp_timer_get_time(), &next_power_log);
     update_history(&snapshot, &records, &intake);
     ESP_LOGI(TAG, "start load=%d minutes=%u style=%d resumed=%d phase=%d deadline_ms=%lld",
              store.load_result, (unsigned)store.active.interval_minutes, store.active.style, resumed,
@@ -670,7 +732,9 @@ void diag_app_task(void *arg)
         bool received = xQueueReceive(diag_events, &event, wait) == pdTRUE;
         bool clock_event = received && event.kind >= DIAG_EVENT_CLOCK_OPEN &&
                            event.kind <= DIAG_EVENT_CLOCK_CONFIRM;
-        if (received && !clock_event) process_event(&fsm, &daily, &store, &records, &timer_store, &intake, &snapshot, &event);
+        bool shutdown_event = received && event.kind == DIAG_EVENT_SHUTDOWN;
+        bool app_event = received && !clock_event && !shutdown_event;
+        if (app_event) process_event(&fsm, &daily, &store, &records, &timer_store, &intake, &snapshot, &event);
         now = esp_timer_get_time();
         bool finalized = service_records(&records, &snapshot, &timer_store, &fsm, now);
         now = esp_timer_get_time();
@@ -688,6 +752,7 @@ void diag_app_task(void *arg)
         if (now >= next_tick) {
             snapshot.seconds = (uint32_t)((now - start) / 1000000);
             next_tick = start + ((int64_t)snapshot.seconds + 1) * 1000000;
+            sample_power(&power, &snapshot, now, &next_power_log);
             sample_us = read_calendar(&snapshot.clock);
             observe_calendar(&records, &snapshot.clock, sample_us / 1000);
             if (!snapshot.short_mode && !received && !finalized) resolve_one(&records);
@@ -696,13 +761,24 @@ void diag_app_task(void *arg)
                              previous.interval_ms != snapshot.drink.interval_ms;
         if (finalized) {
             next_checkpoint = esp_timer_get_time() + TIMER_CHECKPOINT_US;
-        } else if (!snapshot.short_mode && records.transaction.stage == DRINK_CONFIRM_IDLE &&
+        } else if (!shutdown_event && !snapshot.short_mode && records.transaction.stage == DRINK_CONFIRM_IDLE &&
                    (timer_changed || now >= next_checkpoint)) {
             drink_timer_save(&timer_store, store.active.interval_minutes, &snapshot.drink);
             next_checkpoint = esp_timer_get_time() + TIMER_CHECKPOINT_US;
         }
+        if (shutdown_event) {
+            snapshot.shutdown_result = request_shutdown(&snapshot, &timer_store, &records, event.sent_us);
+            snapshot.shutdown_sequence = event.sequence;
+            ESP_LOGI(POWER_TAG, "shutdown seq=%lu result=%d", (unsigned long)event.sequence,
+                     snapshot.shutdown_result);
+
+            // The request suppresses the usual checkpoint branch for this iteration.
+            if (timer_changed && snapshot.shutdown_result != DIAG_SHUTDOWN_STILL_POWERED) {
+                next_checkpoint = now;
+            }
+        }
         update_history(&snapshot, &records, &intake);
-        if (received && !clock_event) {
+        if (app_event) {
             ESP_LOGI(TAG, "app seq=%lu kind=%d result=%d latency_us=%lld", (unsigned long)event.sequence,
                      event.kind, snapshot.result, (long long)(snapshot.processed_us - event.sent_us));
             if (event.kind == DIAG_EVENT_SAVE_SETTINGS) {

@@ -12,6 +12,7 @@
 #include "drink_clock.h"
 #include "drink_fsm.h"
 #include "drink_intake.h"
+#include "drink_power.h"
 #include "drink_settings.h"
 
 #ifdef __cplusplus
@@ -34,6 +35,7 @@ typedef enum {
     DIAG_EVENT_SAVE_INTAKE,
     DIAG_EVENT_HISTORY_READ,
     DIAG_EVENT_HISTORY_CORRECT,
+    DIAG_EVENT_SHUTDOWN,
 } diag_event_kind_t;
 
 typedef struct {
@@ -108,6 +110,16 @@ typedef enum {
     DIAG_RECORD_UNAVAILABLE,
 } diag_record_status_t;
 
+typedef enum {
+    DIAG_SHUTDOWN_NONE,
+    DIAG_SHUTDOWN_DISABLED,
+    DIAG_SHUTDOWN_BUSY,
+    DIAG_SHUTDOWN_STALE,
+    DIAG_SHUTDOWN_STORAGE_ERROR,
+    DIAG_SHUTDOWN_RELEASE_ERROR,
+    DIAG_SHUTDOWN_STILL_POWERED,
+} diag_shutdown_result_t;
+
 typedef struct {
     uint32_t processed;
     uint32_t last_sequence;
@@ -140,6 +152,9 @@ typedef struct {
     drink_intake_save_result_t intake_save_result;
     drink_intake_today_t today;
     diag_history_page_t history;
+    drink_power_view_t power;
+    uint32_t shutdown_sequence;
+    diag_shutdown_result_t shutdown_result;
 } diag_snapshot_t;
 
 extern QueueHandle_t diag_events;

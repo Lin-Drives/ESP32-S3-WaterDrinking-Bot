@@ -6,12 +6,12 @@
 
 #include "esp_heap_caps.h"
 
-#include "PWR_Key.h"
 #include "LVGL_Driver.h"
 #include "LVGL_Probe.h"
 
 #include "confirm_guard.h"
 #include "diag_comm.h"
+#include "drink_power_board.h"
 #include "drink_ui.h"
 #include "drink_ui_flow.h"
 #include "gudu.h"
@@ -23,6 +23,8 @@ LV_FONT_DECLARE(drink_font_clock);
 #define COLOR_INK 0x123752
 #define COLOR_PRIMARY 0x146285
 #define COLOR_BUTTON 0xD4EAF2
+#define COLOR_LOW_VOLTAGE 0x88430C
+#define COLOR_CRITICAL_VOLTAGE 0x952C2C
 
 #define STRESS_SWITCHES 100
 #define STRESS_STEP_MS 100
@@ -86,6 +88,7 @@ typedef struct {
     lv_obj_t *message;
     lv_obj_t *status;
     lv_obj_t *mode;
+    lv_obj_t *power;
 } screen_t;
 
 typedef enum {
@@ -107,6 +110,7 @@ static drink_settings_t draft;
 static uint32_t sequence;
 static uint32_t save_sequence;
 static uint32_t mode_sequence;
+static uint32_t shutdown_pending;
 static bool save_pending;
 static bool mode_pending;
 static lv_obj_t *style_button[DRINK_STYLE_COUNT];
@@ -891,6 +895,7 @@ static void create_home(void)
     lv_obj_set_style_text_color(home->message, lv_color_hex(COLOR_PRIMARY), 0);
     home->actor = gudu_create(home->root, 48, 98, 144, &home->pose);
     home->time = label(home->root, "--:--", 0, 252, 240, NULL);
+    home->power = label(home->root, "电压未知", 4, 282, 232, NULL);
     lv_obj_add_event_cb(home->root, controls_repeat_release, LV_EVENT_PRESS_LOST, NULL);
 
     screen_t *controls = &screens[DRINK_UI_CONTROLS];
@@ -898,6 +903,7 @@ static void create_home(void)
     controls->calendar = label(controls->root, "待校时", 8, 17, 152, NULL);
     controls->actor = gudu_create(controls->root, 64, 20, 112, &controls->pose);
     button(controls->root, "设置", 170, 11, 58, 42, UI_OPEN_SETTINGS, false);
+    controls->power = label(controls->root, "电压未知", 165, 56, 75, NULL);
     controls->time = label(controls->root, "--:--", 0, 112, 240, &drink_font_clock);
     history_entry = button(controls->root, "近七日 >", 8, 153, 224, 103, UI_OPEN_HISTORY, false);
     lv_obj_t *caption = lv_obj_get_child(history_entry, 0);
@@ -1182,6 +1188,7 @@ static void create_alerts(void)
     lv_obj_t *root = make_screen(DRINK_UI_REMINDER);
     reminder->actor = gudu_create(root, 48, 13, 144, &reminder->pose);
     reminder->mode = label(root, "", 7, 6, 81, NULL);
+    reminder->power = label(root, "", 165, 4, 75, NULL);
     reminder->status = label(root, "", 0, 148, 240, NULL);
     reminder->message = label(root, "", 8, 173, 224, NULL);
     button(root, "已喝水", 16, 205, 208, 50, UI_CONFIRM, true);
@@ -1228,7 +1235,7 @@ static void create_diagnostics(void)
 {
     screen_t *diag = &screens[DRINK_UI_DIAGNOSTIC];
     lv_obj_t *root = make_screen(DRINK_UI_DIAGNOSTIC);
-    label(root, "M2.5 / DIAGNOSTICS", 0, 8, 240, NULL);
+    diag->power = label(root, "BAT -- / source unknown", 0, 8, 240, NULL);
     const uint32_t colors[] = {0xFF0000, 0x00FF00, 0x0000FF};
     for (unsigned i = 0; i < sizeof(colors) / sizeof(colors[0]); ++i) {
         lv_obj_t *strip = lv_obj_create(root);
@@ -1340,6 +1347,7 @@ static void apply_snapshot(const diag_snapshot_t *received, int64_t now_us)
     bool pending_changed = latest.pending_count != received->pending_count ||
                            latest.today_available != received->today_available;
     int64_t now_ms = now_us / 1000;
+    if (shutdown_pending == received->shutdown_sequence) shutdown_pending = 0;
     if (mode_changed) {
         if (screens[DRINK_UI_DIAGNOSTIC].root) {
             set_static_text(diag_short_label, received->short_mode ? "END 10s" : "START 10s");
@@ -1829,12 +1837,58 @@ static void update_diagnostic_metrics(int64_t now_ms)
 }
 
 /**
+ * @brief Show the measured terminal voltage and any sustained low-voltage warning.
+ * @param[in] view Battery label on the visible screen.
+ */
+static void update_power_text(lv_obj_t *view)
+{
+    drink_power_view_t battery = latest.power;
+    if (visible == DRINK_UI_DIAGNOSTIC) {
+        char text[40];
+        const char *source = battery.source == DRINK_POWER_SOURCE_EXTERNAL ? "EXT" :
+                             battery.source == DRINK_POWER_SOURCE_BATTERY ? "BAT" :
+                             battery.source == DRINK_POWER_SOURCE_NO_BATTERY ? "EMPTY" : "?";
+        if (battery.quality == DRINK_POWER_VALID) {
+            const char *level = battery.level == DRINK_POWER_CRITICAL ? "CRIT" :
+                                battery.level == DRINK_POWER_LOW ? "LOW" : "OK";
+            snprintf(text, sizeof(text), "BAT %u mV / %s / SRC %s", (unsigned)battery.terminal_mv, level, source);
+        } else {
+            snprintf(text, sizeof(text), "BAT -- / ADC %d / SRC %s", battery.quality, source);
+        }
+        set_changed_text(view, text);
+        return;
+    }
+    bool warning = drink_power_economy(battery);
+    if (visible == DRINK_UI_REMINDER && !warning) {
+        set_static_text(view, "");
+        return;
+    }
+    if (battery.quality != DRINK_POWER_VALID) {
+        set_static_text(view, "电压未知");
+    } else {
+        unsigned centivolts = ((unsigned)battery.terminal_mv + 5) / 10;
+        const char *caption = warning && battery.level == DRINK_POWER_CRITICAL ? "电压过低" :
+                              warning ? "电压低" : visible == DRINK_UI_HOME ? "电压约" : "";
+        const char *separator = visible == DRINK_UI_HOME ? " " : "\n";
+        char text[40];
+        snprintf(text, sizeof(text), "%s%s%u.%02u V", caption, *caption ? separator : "",
+                 centivolts / 100, centivolts % 100);
+        set_changed_text(view, text);
+    }
+    uint32_t color = !warning ? COLOR_INK :
+                     battery.level == DRINK_POWER_CRITICAL ? COLOR_CRITICAL_VOLTAGE : COLOR_LOW_VOLTAGE;
+    lv_color_t tint = lv_color_hex(color);
+    if (lv_obj_get_style_text_color(view, 0).full != tint.full) lv_obj_set_style_text_color(view, tint, 0);
+}
+
+/**
  * @brief Update labels for the visible screen from current App state.
  * @param[in] now_ms Current monotonic milliseconds.
  */
 static void update_text(int64_t now_ms)
 {
     screen_t *view = &screens[visible];
+    if (view->power != NULL) update_power_text(view->power);
     if (view->mode != NULL) set_static_text(view->mode, latest.short_mode ? "10 秒测试" : "");
     if (view->calendar != NULL) {
         if (latest.clock.valid) {
@@ -1965,10 +2019,30 @@ static void update_backlight(void)
         target = 70;
         break;
     }
-    if (LCD_Backlight == 0 || target == LCD_Backlight) return;
+    if (drink_power_economy(latest.power) &&
+        (visible == DRINK_UI_HOME || (visible == DRINK_UI_REMINDER && !latest.drink.bright))) {
+        target = latest.power.level == DRINK_POWER_CRITICAL ? 15 : 25;
+    }
+    if (target == LCD_Backlight) return;
     LCD_Backlight = (uint8_t)target;
     Set_Backlight(LCD_Backlight);
     ESP_LOGI(TAG, "backlight=%u", target);
+}
+
+/**
+ * @brief Post a debounced physical shutdown gesture to the App FIFO.
+ * @param[in,out] key UI-owned power-key gesture state.
+ * @param[in] now_us Monotonic key sample time in microseconds.
+ */
+static void poll_power_key(drink_power_key_t *key, int64_t now_us)
+{
+    if (!drink_power_key_update(key, drink_power_board_key_pressed(), now_us / 1000) || shutdown_pending) return;
+    diag_event_t request = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = ++sequence, .sent_us = now_us };
+    if (xQueueSend(diag_events, &request, 0) == pdPASS) {
+        shutdown_pending = request.sequence;
+    } else {
+        ESP_LOGW(TAG, "shutdown gesture dropped: App queue full");
+    }
 }
 
 /**
@@ -2010,6 +2084,7 @@ void drink_ui_task(void *arg)
     create_home();
     create_settings();
     create_alerts();
+    drink_power_key_t key = {0};
     int64_t next_power = 0;
     int64_t next_sample = 0;
     int64_t next_report = 0;
@@ -2043,9 +2118,10 @@ void drink_ui_task(void *arg)
         }
         lv_timer_handler();
         read_display_probe();
-        if (now_ms >= next_power) {
-            PWR_Loop();
-            next_power = now_ms + 100;
+        int64_t key_us = esp_timer_get_time();
+        if (key_us / 1000 >= next_power) {
+            poll_power_key(&key, key_us);
+            next_power = key_us / 1000 + DRINK_POWER_KEY_POLL_MS;
         }
         if (now_ms >= next_sample) {
             report_memory(now_ms >= next_report);

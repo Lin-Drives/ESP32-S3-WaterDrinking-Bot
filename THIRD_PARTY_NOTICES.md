@@ -17,7 +17,7 @@
 
 | 内容 | 来源、范围及许可 |
 | --- | --- |
-| Noto Sans SC Regular | [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 的字形经子集化和栅格化，嵌入 `main/ui/drink_font.c`。采用 [SIL OFL 1.1][noto]，生成与增补来源见[调试记录 013][clock-notes]、[016][confirm-notes]、[017][intake-notes]和[021][history-notes] |
+| Noto Sans SC Regular | [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 的字形经子集化和栅格化，嵌入 `main/ui/drink_font.c`。采用 [SIL OFL 1.1][noto]，生成与增补来源见[调试记录 013][clock-notes]、[016][confirm-notes]、[017][intake-notes]、[021][history-notes]和[022][power-notes] |
 | Montserrat Medium | [Montserrat Project](https://github.com/JulietaUla/Montserrat) 的字体及 LVGL 生成的字形，包括固件默认的 Montserrat 14，采用 [SIL OFL 1.1][montserrat] |
 | Font Awesome 5 Free | [Font Awesome](https://github.com/FortAwesome/Font-Awesome/tree/5.x) 的字体及合入 LVGL 字库的图标字形。随附[上游许可][font-awesome]，字体采用 [SIL OFL 1.1][font-awesome-ofl]，上游独立图标适用 CC BY 4.0 |
 | DejaVu Sans | [DejaVu Fonts](https://dejavu-fonts.github.io/) 的字体及 LVGL 生成字形。随附[上游许可][dejavu]，其中列有 Bitstream 和 Arev 的相关条款 |
@@ -29,8 +29,8 @@
 | 项目 | 核对情况 |
 | --- | --- |
 | 原始来源 | [Waveshare ESP32-S3-Touch-LCD-2.8 官方资源页](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8#Resources)提供的 [Demo ZIP](https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8/ESP32-S3-Touch-LCD-2.8-Demo.zip)，其中 ESP-IDF 示例是早期导入的来源 |
-| 仍在固件构建中的部分 | `main/Touch_Driver/CST328.*`、`main/LCD_Driver/ST7789.*`、`main/I2C_Driver/`、`main/LVGL_Driver/` 和 `main/PWR_Key/` 中源自 Demo 的代码。若文件另有可识别的上游许可标记，以该标记及实际来源为准 |
-| 其余历史代码 | `main/PCF85063/`、`QMI8658/`、`SD_Card/`、`Audio_Driver/`、`BAT_Driver/`、`Wireless/` 等路径中的厂商示例部分 |
+| 仍在固件构建中的部分 | `main/Touch_Driver/CST328.*`、`main/LCD_Driver/ST7789.*`、`main/I2C_Driver/` 和 `main/LVGL_Driver/` 中源自 Demo 的代码。若文件另有可识别的上游许可标记，以该标记及实际来源为准 |
+| 其余历史代码 | `main/PCF85063/`、`QMI8658/`、`SD_Card/`、`Audio_Driver/`、`BAT_Driver/`、`PWR_Key/`、`Wireless/` 等路径中的厂商示例部分。当前固件使用项目自有的 `main/app/drink_power_board.c` 实现电压采集和电源保持 |
 | 权利状态 | 官方页面提供下载。核对的 ZIP 未找到涵盖上述厂商示例驱动的统一再分发许可。本项目的 MIT 授权不涵盖这些厂商代码。对外分发源码或含这些驱动的固件前，需取得适用授权，或更换为许可明确的实现 |
 
 清理后的工作树已移除 SimSun 字体和对应生成数据、Arial、HYGothic-Medium、含这些文件的 CMSIS 包、音乐和 Widgets 演示及测试音频。旧提交可能仍含这些内容。

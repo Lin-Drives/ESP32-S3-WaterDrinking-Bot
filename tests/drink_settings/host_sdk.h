@@ -140,6 +140,7 @@ typedef unsigned TickType_t;
 typedef void *QueueHandle_t;
 #define pdTRUE 1
 #define portTICK_PERIOD_MS 10
+#define pdMS_TO_TICKS(ms) ((ms) / portTICK_PERIOD_MS)
 
 /** @brief Return a simulated monotonic clock reading.
  * @return Microseconds on the script clock.
@@ -178,6 +179,12 @@ unsigned uxTaskGetStackHighWaterMark(void *task);
  * @param[in] task Unused task handle.
  */
 void vTaskDelete(void *task);
+
+/**
+ * @brief Advance the fixture clock while testing a released battery latch.
+ * @param[in] ticks Number of ticks to wait.
+ */
+void vTaskDelay(TickType_t ticks);
 
 #ifdef __cplusplus
 }

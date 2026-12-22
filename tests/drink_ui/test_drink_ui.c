@@ -1,5 +1,5 @@
 /** @file
- * @brief Exercise the shipped UI with real LVGL input and a headless 240x320 display.
+ * @brief Exercise the shipped UI with real LVGL input and an RGB565 virtual display.
  */
 #include <assert.h>
 #include <stdlib.h>
@@ -15,12 +15,13 @@ static lv_indev_data_t touch;
 static lv_disp_draw_buf_t draw_buffers;
 static lv_disp_drv_t display_driver;
 static lv_indev_drv_t input_driver;
-static lv_color_t draw_pixels[240 * 16];
-static lv_color_t panel[320][240];
+static lv_color_t draw_pixels[DRINK_TEST_PANEL_WIDTH * 16];
+static lv_color_t panel[DRINK_TEST_PANEL_HEIGHT][DRINK_TEST_PANEL_WIDTH];
 static diag_event_t command;
 static unsigned sends;
 static bool queue_full;
 static uint8_t pwm;
+static bool power_key_pressed;
 static diag_snapshot_t backend;
 static drink_fsm_t fsm;
 static int64_t input_edge_us;
@@ -41,7 +42,8 @@ uint8_t LCD_Backlight = 70;
  */
 static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels)
 {
-    assert(area->x1 >= 0 && area->x2 < 240 && area->y1 >= 0 && area->y2 < 320);
+    assert(area->x1 >= 0 && area->x2 < DRINK_TEST_PANEL_WIDTH &&
+           area->y1 >= 0 && area->y2 < DRINK_TEST_PANEL_HEIGHT);
     for (int y = area->y1; y <= area->y2; ++y) {
         for (int x = area->x1; x <= area->x2; ++x) panel[y][x] = *pixels++;
     }
@@ -103,10 +105,10 @@ bool lvgl_probe_read(lvgl_probe_sample_t *sample)
 void LVGL_Init(void)
 {
     lv_init();
-    lv_disp_draw_buf_init(&draw_buffers, draw_pixels, NULL, 240 * 16);
+    lv_disp_draw_buf_init(&draw_buffers, draw_pixels, NULL, DRINK_TEST_PANEL_WIDTH * 16);
     lv_disp_drv_init(&display_driver);
-    display_driver.hor_res = 240;
-    display_driver.ver_res = 320;
+    display_driver.hor_res = DRINK_TEST_PANEL_WIDTH;
+    display_driver.ver_res = DRINK_TEST_PANEL_HEIGHT;
     display_driver.draw_buf = &draw_buffers;
     display_driver.flush_cb = flush;
     lv_disp_drv_register(&display_driver);
@@ -116,8 +118,11 @@ void LVGL_Init(void)
     input = lv_indev_drv_register(&input_driver);
 }
 
-/** @brief Ignore physical power-button polling. */
-void PWR_Loop(void) {}
+/**
+ * @brief Supply the simulated hardware key level.
+ * @return True if the test is pressing the power key.
+ */
+bool drink_power_board_key_pressed(void) { return power_key_pressed; }
 
 /**
  * @brief Capture requested backlight output.
@@ -323,9 +328,9 @@ static void save_screen(const char *name)
     snprintf(path, sizeof(path), "%s/%s.ppm", directory, name);
     FILE *file = fopen(path, "wb");
     assert(file);
-    fputs("P6\n240 320\n255\n", file);
-    for (unsigned y = 0; y < 320; ++y) {
-        for (unsigned x = 0; x < 240; ++x) {
+    fprintf(file, "P6\n%d %d\n255\n", DRINK_TEST_PANEL_WIDTH, DRINK_TEST_PANEL_HEIGHT);
+    for (unsigned y = 0; y < DRINK_TEST_PANEL_HEIGHT; ++y) {
+        for (unsigned x = 0; x < DRINK_TEST_PANEL_WIDTH; ++x) {
             lv_color32_t color = {.full = lv_color_to32(panel[y][x])};
             uint8_t rgb[] = { color.ch.red, color.ch.green, color.ch.blue };
             assert(fwrite(rgb, sizeof(rgb), 1, file) == 1);
@@ -695,6 +700,81 @@ static void test_history_ui(void)
     reply_history(mixed);
     tap(33, 26);
     assert(visible == DRINK_UI_CONTROLS);
+}
+
+/** @brief Verify battery labels, PWM priority, and the power-key request through the UI. */
+static void test_power_ui(void)
+{
+    assert(visible == DRINK_UI_CONTROLS);
+    lv_obj_t *power = screens[DRINK_UI_CONTROLS].power;
+    backend.power = (drink_power_view_t){ .quality = DRINK_POWER_NO_CALIBRATION };
+    frame(40);
+    assert(strcmp(lv_label_get_text(power), "电压未知") == 0 && pwm == 70);
+    check_caption("电压未知", &drink_font_zh, lv_obj_get_width(power));
+    save_screen("power-unknown");
+
+    backend.power = (drink_power_view_t){ .terminal_mv = 3720, .quality = DRINK_POWER_VALID };
+    frame(40);
+    assert(strcmp(lv_label_get_text(power), "3.72 V") == 0 && pwm == 70);
+    save_screen("power-normal");
+
+    backend.power.terminal_mv = 2950;
+    backend.power.level = DRINK_POWER_CRITICAL;
+    frame(40);
+    assert(strcmp(lv_label_get_text(power), "电压过低\n2.95 V") == 0 && pwm == 70);
+    check_caption("电压过低", &drink_font_zh, lv_obj_get_width(power));
+    check_caption("2.95 V", &drink_font_zh, lv_obj_get_width(power));
+    save_screen("power-critical");
+
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_REMINDER].power), "电压过低\n2.95 V") == 0);
+    save_screen("power-reminder");
+    tap(120, 228);
+    assert(command.kind == DIAG_EVENT_CONFIRM);
+    accept_drink_command();
+    at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
+    assert(visible == DRINK_UI_HOME && pwm == 15);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_HOME].message), "轻触展开") == 0);
+    backend.power.level = DRINK_POWER_LOW;
+    backend.power.terminal_mv = 3400;
+    frame(40);
+    assert(pwm == 25);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_HOME].power), "电压低 3.40 V") == 0);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_HOME].message), "轻触展开") == 0);
+    save_screen("power-low-home");
+    backend.power = (drink_power_view_t){ .terminal_mv = 3720, .quality = DRINK_POWER_VALID };
+    frame(40);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_HOME].power), "电压约 3.72 V") == 0);
+    save_screen("power-normal-home");
+    backend.power = (drink_power_view_t){ .quality = DRINK_POWER_NO_CALIBRATION };
+    frame(40);
+    assert(strcmp(lv_label_get_text(screens[DRINK_UI_HOME].power), "电压未知") == 0);
+    save_screen("power-unknown-home");
+    backend.power.level = DRINK_POWER_LOW;
+    backend.power.terminal_mv = 3400;
+    backend.power.quality = DRINK_POWER_VALID;
+    at(latest.drink.next_reminder_ms);
+    assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    frame(30000);
+    assert(visible == DRINK_UI_REMINDER && pwm == 25);
+    backend.power = (drink_power_view_t){ .quality = DRINK_POWER_OUT_OF_RANGE };
+    frame(40);
+    assert(pwm == 35 && lv_label_get_text(screens[DRINK_UI_REMINDER].power)[0] == '\0');
+
+    drink_power_key_t key = {0};
+    unsigned before = sends;
+    for (int64_t ms = 0; ms <= 80; ms += 20) poll_power_key(&key, ms * 1000);
+    power_key_pressed = true;
+    for (int64_t ms = 100; ms < 2100; ms += 20) poll_power_key(&key, ms * 1000);
+    assert(sends == before);
+    power_key_pressed = false;
+    for (int64_t ms = 2100; ms <= 2200; ms += 20) poll_power_key(&key, ms * 1000);
+    assert(sends == before + 1 && command.kind == DIAG_EVENT_SHUTDOWN && shutdown_pending == command.sequence);
+    backend.shutdown_sequence = command.sequence;
+    backend.shutdown_result = DIAG_SHUTDOWN_DISABLED;
+    frame(40);
+    assert(shutdown_pending == 0);
 }
 
 /**
@@ -1155,6 +1235,7 @@ int main(void)
 
     at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
     test_history_ui();
+    test_power_ui();
 
     for (unsigned style = 0; style < DRINK_STYLE_COUNT; ++style) {
         for (unsigned tier = 0; tier < 4; ++tier) check_caption(reminder_text[style][tier], &drink_font_zh, 224);

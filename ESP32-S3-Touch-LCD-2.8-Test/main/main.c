@@ -1,10 +1,10 @@
 /** @file
  * @brief Initialize the board and start the offline App and UI tasks.
  */
-#include "PWR_Key.h"
 #include "LVGL_Driver.h"
 
 #include "diag_comm.h"
+#include "drink_power_board.h"
 #include "drink_ui.h"
 
 /**
@@ -12,7 +12,7 @@
  */
 void app_main(void)
 {
-    PWR_Init();
+    drink_power_hold_init();
     LCD_Init();
     ESP_ERROR_CHECK(diag_comm_init() ? ESP_OK : ESP_ERR_NO_MEM);
     BaseType_t created = xTaskCreatePinnedToCore(diag_app_task, "app", DRINK_APP_STACK_BYTES, NULL, 3, NULL, 0);
