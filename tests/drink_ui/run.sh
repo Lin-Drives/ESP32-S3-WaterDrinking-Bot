@@ -20,7 +20,7 @@ height=${DRINK_TEST_PANEL_HEIGHT:-320}
 if [ "$sprites" = 1 ]; then
     set -- "$@" "$project/main/ui/gudu_assets.c"
 fi
-${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_COLOR_DEPTH=16 -DLV_MEM_SIZE=49152 -DCONFIG_GUDU_SPRITES="$sprites" \
+${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_COLOR_DEPTH=16 -DLV_MEM_SIZE=53248 -DCONFIG_GUDU_SPRITES="$sprites" \
   -DDRINK_TEST_PANEL_WIDTH="$width" -DDRINK_TEST_PANEL_HEIGHT="$height" \
   -I "$lvgl" -I "$project/main/ui" -I "$project/main/app" -I "$tests" \
   -I "$root/tests/drink_settings" -I "$tmp" -I "$project/main/LVGL_Driver" \

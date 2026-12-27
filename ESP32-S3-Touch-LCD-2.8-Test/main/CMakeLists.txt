@@ -17,6 +17,7 @@ idf_component_register(
         "app/drink_power.c"
         "app/drink_power_board.c"
         "app/drink_timer_store.c"
+        "app/drink_voice.c"
         "ui/drink_ui.c"
         "ui/drink_ui_flow.c"
         "ui/gudu.c"
@@ -37,9 +38,22 @@ idf_component_register(
         "Touch_Driver"
         "Touch_Driver/esp_lcd_touch"
         "LVGL_Driver"
-    PRIV_REQUIRES bt driver esp_adc nvs_flash
+    PRIV_REQUIRES bt driver esp_adc esp_driver_i2s nvs_flash
 )
 
 if(CONFIG_GUDU_SPRITES)
     target_sources(${COMPONENT_LIB} PRIVATE "ui/gudu_assets.c")
+endif()
+
+set(GUDU_REMINDER_PCM "${CMAKE_CURRENT_LIST_DIR}/voice/gudu_reminder.pcm" CACHE FILEPATH
+    "Short reminder in raw mono 16000 Hz signed 16-bit little-endian PCM")
+if(EXISTS "${GUDU_REMINDER_PCM}")
+    file(SIZE "${GUDU_REMINDER_PCM}" gudu_prompt_bytes)
+    math(EXPR gudu_prompt_remainder "${gudu_prompt_bytes} % 2")
+    if(gudu_prompt_bytes LESS 2 OR gudu_prompt_bytes GREATER 128000 OR gudu_prompt_remainder)
+        message(FATAL_ERROR "Reminder PCM must contain 1 to 64000 complete mono samples")
+    endif()
+    configure_file("${GUDU_REMINDER_PCM}" "${CMAKE_CURRENT_BINARY_DIR}/gudu_reminder.pcm" COPYONLY)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_BINARY_DIR}/gudu_reminder.pcm" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE DRINK_VOICE_PLAYBACK)
 endif()

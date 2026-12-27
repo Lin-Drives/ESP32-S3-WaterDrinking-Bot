@@ -31,6 +31,7 @@ static struct {
 
 static bool started; /* App task only. */
 static struct ble_npl_event window_event;
+static struct ble_npl_event restart_event; /* Enqueued by the NimBLE task only. */
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE; /* NimBLE task only. */
 static int64_t radio_deadline_ms; /* Advertising or connection generation. */
 
@@ -169,6 +170,11 @@ static void update_radio(void)
             return;
         }
         radio_deadline_ms = 0;
+        /* NimBLE requires a separate host event to restart after stopping advertising. */
+        if (remaining_ms > 0 && result == DRINK_BLE_WAITING) {
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &restart_event);
+        }
+        return;
     }
     if (remaining_ms <= 0 || result != DRINK_BLE_WAITING) return;
 
@@ -259,10 +265,12 @@ static bool start_host(void)
         ble_hs_cfg.sync_cb = update_radio;
         ble_hs_cfg.reset_cb = host_reset;
         ble_npl_event_init(&window_event, window_changed, NULL);
+        ble_npl_event_init(&restart_event, window_changed, NULL);
         BaseType_t created = xTaskCreatePinnedToCore(host_task, "nimble_host", CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE,
                                                      NULL, configMAX_PRIORITIES - 4, NULL, CONFIG_BT_NIMBLE_PINNED_TO_CORE);
         if (created == pdPASS) return true;
         result = ESP_ERR_NO_MEM;
+        ble_npl_event_deinit(&restart_event);
         ble_npl_event_deinit(&window_event);
     }
     ESP_LOGW(TAG, "NimBLE startup rc=%d status=%s", rc, esp_err_to_name(result));

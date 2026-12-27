@@ -12,6 +12,7 @@
 #include "drink_power_board.h"
 #include "drink_rtc.h"
 #include "drink_timer_store.h"
+#include "drink_voice.h"
 
 #define DIAG_SHORT_INTERVAL_MS INT64_C(10000)
 #define TIMER_CHECKPOINT_US INT64_C(60000000)
@@ -569,6 +570,21 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
     case DIAG_EVENT_HISTORY_CORRECT:
         process_history(snapshot, records, timer, event);
         break;
+    case DIAG_EVENT_POWER_SIMULATION:
+        switch (event->power_simulation_mv) {
+        case 0:
+        case 4000:
+        case 3200:
+        case 3000:
+        case 2800:
+            snapshot->power_simulation_mv = event->power_simulation_mv;
+            break;
+        default:
+            snapshot->result = DRINK_FSM_INVALID;
+            ESP_LOGW(POWER_TAG, "rejected simulation input_mv=%u", (unsigned)event->power_simulation_mv);
+            break;
+        }
+        break;
     case DIAG_EVENT_SHORT_MODE:
         if (blocked) {
             snapshot->result = DRINK_FSM_IGNORED;
@@ -602,25 +618,27 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
 /**
  * @brief Sample the battery terminal and log changes or a periodic ADC diagnostic.
  * @param[in,out] monitor App-owned voltage monitor.
- * @param[in,out] snapshot Latest complete App view.
+ * @param[in] previous Previous real voltage view.
  * @param[in] now_us Monotonic time in microseconds.
+ * @param[in] seconds Elapsed uptime in seconds.
  * @param[in,out] next_log Next periodic log time in uptime seconds.
+ * @return Filtered real voltage view for protection.
  */
-static void sample_power(drink_power_monitor_t *monitor, diag_snapshot_t *snapshot, int64_t now_us,
-                         uint32_t *next_log)
+static drink_power_view_t sample_power(drink_power_monitor_t *monitor, drink_power_view_t previous,
+                                       int64_t now_us, uint32_t seconds, uint32_t *next_log)
 {
     drink_power_measurement_t reading = drink_power_board_measure();
     int64_t elapsed_us = esp_timer_get_time() - now_us;
     drink_power_view_t next = drink_power_observe(monitor, &drink_power_limits, reading.sample, now_us / 1000);
-    if (snapshot->seconds >= *next_log || next.quality != snapshot->power.quality ||
-        next.level != snapshot->power.level || next.source != snapshot->power.source) {
+    if (seconds >= *next_log || next.quality != previous.quality ||
+        next.level != previous.level || next.source != previous.source) {
         ESP_LOGI(POWER_TAG, "raw=%d adc_mv=%d terminal_mv=%u avg_mv=%u quality=%d level=%d "
                  "source=%d error=%s read_us=%lld", reading.raw, reading.adc_mv,
                  (unsigned)reading.sample.terminal_mv, (unsigned)next.terminal_mv, next.quality,
                  next.level, next.source, esp_err_to_name(reading.error), (long long)elapsed_us);
-        *next_log = snapshot->seconds + POWER_LOG_SECONDS;
+        *next_log = seconds + POWER_LOG_SECONDS;
     }
-    snapshot->power = next;
+    return next;
 }
 
 /**
@@ -654,14 +672,14 @@ static diag_shutdown_result_t request_shutdown(const diag_snapshot_t *snapshot, 
 }
 
 /**
- * @brief Save the daily timer and release the battery latch after 2.8 V cutoff.
+ * @brief Save the daily timer before a qualified cutoff.
  * @param[in] snapshot Current App view including the daily timer.
  * @param[in,out] timer App-owned checkpoint store.
  * @param[in] records Confirmation transaction and history state.
- * @return The reason the cutoff returned instead of removing power.
+ * @return DIAG_SHUTDOWN_NONE if the checkpoint is durable, otherwise the blocker.
  */
-static diag_shutdown_result_t request_cutoff(const diag_snapshot_t *snapshot, drink_timer_store_t *timer,
-                                             const record_app_t *records)
+static diag_shutdown_result_t checkpoint_cutoff(const diag_snapshot_t *snapshot, drink_timer_store_t *timer,
+                                                const record_app_t *records)
 {
     if (drink_clock_active(&snapshot->clock_sync) || records->transaction.stage != DRINK_CONFIRM_IDLE) {
         return DIAG_SHUTDOWN_BUSY;
@@ -670,8 +688,17 @@ static diag_shutdown_result_t request_cutoff(const diag_snapshot_t *snapshot, dr
         !drink_timer_save(timer, snapshot->settings.interval_minutes, &snapshot->drink)) {
         return DIAG_SHUTDOWN_STORAGE_ERROR;
     }
-    ESP_LOGW(POWER_TAG, "cutoff avg_mv=%u, timer durable, releasing latch",
-             (unsigned)snapshot->power.terminal_mv);
+    return DIAG_SHUTDOWN_NONE;
+}
+
+/**
+ * @brief Release the battery latch after a qualified real ADC reading and durable checkpoint.
+ * @param[in] real_power Filtered real ADC view that qualified for cutoff.
+ * @return The reason the release returned instead of removing power.
+ */
+static diag_shutdown_result_t release_on_cutoff(drink_power_view_t real_power)
+{
+    ESP_LOGW(POWER_TAG, "cutoff avg_mv=%u, timer durable, releasing latch", (unsigned)real_power.terminal_mv);
     if (!drink_power_board_cut()) return DIAG_SHUTDOWN_RELEASE_ERROR;
     vTaskDelay(pdMS_TO_TICKS(SHUTDOWN_TRIAL_MS));
     drink_power_board_restore();
@@ -691,6 +718,9 @@ void diag_app_task(void *arg)
     records = (record_app_t){0};
     diag_snapshot_t snapshot = {0};
     drink_power_monitor_t power = {0};
+    drink_power_monitor_t simulated_monitor = {0};
+    drink_power_view_t real_power = {0};
+    diag_shutdown_result_t simulation_result = DIAG_SHUTDOWN_NONE;
     uint32_t next_power_log = 0;
     bool cutoff_held = false;
     drink_power_adc_init();
@@ -729,7 +759,8 @@ void diag_app_task(void *arg)
     int64_t sample_us = read_calendar(&snapshot.clock);
     observe_calendar(&records, &snapshot.clock, sample_us / 1000);
     service_records(&records, &snapshot, &timer_store, &fsm, esp_timer_get_time());
-    sample_power(&power, &snapshot, esp_timer_get_time(), &next_power_log);
+    real_power = sample_power(&power, real_power, esp_timer_get_time(), snapshot.seconds, &next_power_log);
+    snapshot.power = real_power;
     update_history(&snapshot, &records, &intake);
     ESP_LOGI(TAG, "start load=%d minutes=%u style=%d resumed=%d phase=%d deadline_ms=%lld",
              store.load_result, (unsigned)store.active.interval_minutes, store.active.style, resumed,
@@ -762,7 +793,22 @@ void diag_app_task(void *arg)
                            event.kind <= DIAG_EVENT_CLOCK_CONFIRM;
         bool shutdown_event = received && event.kind == DIAG_EVENT_SHUTDOWN;
         bool app_event = received && !clock_event && !shutdown_event;
+        uint16_t previous_simulation_mv = snapshot.power_simulation_mv;
         if (app_event) process_event(&fsm, &daily, &store, &records, &timer_store, &intake, &snapshot, &event);
+        if (snapshot.power_simulation_mv != previous_simulation_mv) {
+            if (snapshot.power_simulation_mv == 0) {
+                simulated_monitor = (drink_power_monitor_t){0};
+                simulation_result = DIAG_SHUTDOWN_NONE;
+                snapshot.power = real_power;
+                ESP_LOGI(POWER_TAG, "simulation off, showing real ADC");
+            } else {
+                if (previous_simulation_mv == 0) {
+                    snapshot.power = (drink_power_view_t){ .quality = DRINK_POWER_WAITING };
+                }
+                ESP_LOGI(POWER_TAG, "simulation input_mv=%u, real ADC protection active",
+                         (unsigned)snapshot.power_simulation_mv);
+            }
+        }
         now = esp_timer_get_time();
         bool finalized = service_records(&records, &snapshot, &timer_store, &fsm, now);
         now = esp_timer_get_time();
@@ -777,17 +823,57 @@ void diag_app_task(void *arg)
             snapshot.clock_sequence = event.sequence;
         }
         now = esp_timer_get_time();
+        bool simulated_checkpoint_saved = false;
         if (now >= next_power) {
-            sample_power(&power, &snapshot, now, &next_power_log);
+            real_power = sample_power(&power, real_power, now, snapshot.seconds, &next_power_log);
             next_power = now + DRINK_POWER_SAMPLE_MS * INT64_C(1000);
-            if (cutoff_held && snapshot.power.quality == DRINK_POWER_VALID &&
-                snapshot.power.level != DRINK_POWER_CUTOFF) {
+            if (snapshot.power_simulation_mv != 0) {
+                drink_power_sample_t input = {
+                    .quality = DRINK_POWER_VALID,
+                    .source = DRINK_POWER_SOURCE_UNKNOWN,
+                    .terminal_mv = snapshot.power_simulation_mv,
+                };
+                drink_power_view_t simulated = drink_power_observe(&simulated_monitor, &drink_power_limits,
+                                                                   input, now / 1000);
+                if (simulated.quality != snapshot.power.quality || simulated.level != snapshot.power.level) {
+                    ESP_LOGI(POWER_TAG, "simulation input_mv=%u avg_mv=%u quality=%d level=%d",
+                             (unsigned)input.terminal_mv, (unsigned)simulated.terminal_mv,
+                             simulated.quality, simulated.level);
+                }
+                snapshot.power = simulated;
+                if (simulated.quality == DRINK_POWER_VALID && simulated.level != DRINK_POWER_CUTOFF) {
+                    simulation_result = DIAG_SHUTDOWN_NONE;
+                }
+            } else {
+                snapshot.power = real_power;
+            }
+            if (cutoff_held && real_power.quality == DRINK_POWER_VALID &&
+                real_power.level != DRINK_POWER_CUTOFF) {
                 cutoff_held = false;
             }
-            if (!cutoff_held && drink_power_cutoff(snapshot.power)) {
-                snapshot.shutdown_result = request_cutoff(&snapshot, &timer_store, &records);
-                ESP_LOGW(POWER_TAG, "cutoff result=%d", snapshot.shutdown_result);
-                if (snapshot.shutdown_result == DIAG_SHUTDOWN_STILL_POWERED) cutoff_held = true;
+            if (drink_power_cutoff(real_power)) {
+                if (!cutoff_held) {
+                    snapshot.shutdown_result = checkpoint_cutoff(&snapshot, &timer_store, &records);
+                    if (snapshot.shutdown_result == DIAG_SHUTDOWN_NONE) {
+                        snapshot.shutdown_result = release_on_cutoff(real_power);
+                    }
+                    ESP_LOGW(POWER_TAG, "cutoff result=%d", snapshot.shutdown_result);
+                    if (snapshot.shutdown_result == DIAG_SHUTDOWN_STILL_POWERED) cutoff_held = true;
+                }
+            } else if (snapshot.power_simulation_mv == drink_power_limits.cutoff.enter_mv &&
+                       drink_power_cutoff(snapshot.power) && !shutdown_event &&
+                       (simulation_result == DIAG_SHUTDOWN_NONE || simulation_result == DIAG_SHUTDOWN_BUSY)) {
+                diag_shutdown_result_t result = snapshot.short_mode ? DIAG_SHUTDOWN_BUSY :
+                                                checkpoint_cutoff(&snapshot, &timer_store, &records);
+                if (result == DIAG_SHUTDOWN_NONE) {
+                    ESP_LOGW(POWER_TAG, "simulated cutoff avg_mv=%u, timer durable, would release GPIO7, "
+                             "staying powered", (unsigned)snapshot.power.terminal_mv);
+                    result = DIAG_SHUTDOWN_STILL_POWERED;
+                    simulated_checkpoint_saved = true;
+                } else if (result != simulation_result) {
+                    ESP_LOGW(POWER_TAG, "simulated cutoff checkpoint deferred or failed, result=%d", result);
+                }
+                simulation_result = result;
             }
         }
         if (now >= next_tick) {
@@ -799,7 +885,12 @@ void diag_app_task(void *arg)
         }
         bool timer_changed = previous.phase != snapshot.drink.phase || previous.round != snapshot.drink.round ||
                              previous.interval_ms != snapshot.drink.interval_ms;
-        if (finalized) {
+        if (previous.phase != DRINK_FSM_REMINDING && snapshot.drink.phase == DRINK_FSM_REMINDING &&
+            snapshot.drink.bright && snapshot.drink.bright_start_ms == snapshot.drink.reminder_start_ms &&
+            !shutdown_event && !drink_power_cutoff(real_power) && store.active.volume != DRINK_VOLUME_MUTED) {
+            drink_voice_announce(store.active.volume);
+        }
+        if (finalized || simulated_checkpoint_saved) {
             next_checkpoint = esp_timer_get_time() + TIMER_CHECKPOINT_US;
         } else if (!shutdown_event && !snapshot.short_mode && records.transaction.stage == DRINK_CONFIRM_IDLE &&
                    (timer_changed || now >= next_checkpoint)) {

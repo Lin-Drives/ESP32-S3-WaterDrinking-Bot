@@ -235,7 +235,7 @@ static void frame(unsigned elapsed)
     show_page(input);
     update_backlight();
     update_text(clock_ms);
-    animate(clock_ms);
+    if (animate(clock_ms)) lv_timer_ready(lv_disp_get_default()->refr_timer);
     lv_timer_handler();
     read_display_probe();
 }
@@ -409,8 +409,29 @@ static void test_intake_editor(void)
     backend.intake_save_result = DRINK_INTAKE_UNCHANGED;
     frame(35);
     assert(!intake_pending && strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "已保存") == 0);
+    const uint16_t amounts[] = {100, 150, 250};
+    const char *const captions[] = {"100 mL", "150 mL", "250 mL"};
+    for (unsigned i = 0; i < sizeof(amounts) / sizeof(amounts[0]); ++i) {
+        tap(36 + i * 56, 235);
+        assert(lv_obj_has_state(intake_preset[1][i], LV_STATE_CHECKED));
+        assert(strcmp(lv_label_get_text(intake_value[1]), captions[i]) == 0);
+        assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存") == 0);
+        assert(latest.intake.amount_ml != amounts[i] && sends == before + 3 + i);
+        tap(175, 297);
+        assert(command.kind == DIAG_EVENT_SAVE_INTAKE && command.intake.amount_ml == amounts[i]);
+        assert(command.intake.goal_ml == 4000 && command.sequence == intake_pending);
+        assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存中") == 0);
+        backend.intake = command.intake;
+        backend.intake_save_sequence = command.sequence;
+        backend.intake_save_result = DRINK_INTAKE_SAVED;
+        frame(35);
+        assert(!intake_pending && latest.intake.amount_ml == amounts[i]);
+        assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "已保存") == 0);
+        assert(lv_obj_has_state(intake_preset[1][i], LV_STATE_CHECKED));
+        frame(1000);
+        assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "已保存") == 0);
+    }
     tap(92, 235);
-    assert(strcmp(lv_label_get_text(lv_obj_get_child(intake_save, 0)), "保存") == 0);
     tap(60, 297);
 
     tap(90, 296);
@@ -421,7 +442,7 @@ static void test_intake_editor(void)
     tap(203, 234);
     assert(intake_draft.goal_ml == 4000 && intake_draft.amount_ml == 0);
     tap(60, 297);
-    assert(visible == DRINK_UI_SETTINGS && sends == before + 3);
+    assert(visible == DRINK_UI_SETTINGS && sends == before + 6);
     tap(35, 295);
     assert(visible == DRINK_UI_CONTROLS);
 }
@@ -441,9 +462,16 @@ static void test_intake_preemption(void)
         frame(44000);
         tap(92, 125);
     }
+    unsigned before_snooze = sends;
+    at(latest.drink.next_reminder_ms - 150);
+    contact(175, 297, LV_INDEV_STATE_PRESSED);
     at(latest.drink.next_reminder_ms);
     assert(visible == DRINK_UI_REMINDER && flow.return_page == DRINK_UI_INTAKE);
+    contact(175, 297, LV_INDEV_STATE_RELEASED); /* Save and Snooze overlap here. */
+    frame(61000);
+    assert(visible == DRINK_UI_REMINDER && !intake_pending && sends == before_snooze);
     tap(120, 282);
+    assert(sends == before_snooze + 1 && command.kind == DIAG_EVENT_SNOOZE);
     accept_drink_command();
     at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
     assert(visible == DRINK_UI_INTAKE && intake_draft.goal_ml == 3000 && intake_draft.amount_ml == 100);
@@ -777,6 +805,69 @@ static void test_power_ui(void)
     assert(shutdown_pending == 0);
 }
 
+/** @brief Verify diagnostic selection, App acknowledgement, and simulated PWM caps. */
+static void test_power_simulation_ui(void)
+{
+    assert(visible == DRINK_UI_DIAGNOSTIC && diagnostic_brightness > 25);
+    unsigned baseline = diagnostic_brightness;
+    drink_power_view_t original_power = backend.power;
+    lv_obj_t *power = screens[visible].power;
+    assert(lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, 0, LV_BTNMATRIX_CTRL_CHECKED));
+
+    queue_full = true;
+    unsigned before = sends;
+    tap(119, 47);
+    queue_full = false;
+    assert(sends == before && latest.power_simulation_mv == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].status), "Queue full, try again") == 0);
+
+    static const struct {
+        uint16_t millivolts;
+        drink_power_level_t level;
+        unsigned limit;
+        const char *status;
+    } cases[] = {
+        {4000, DRINK_POWER_NORMAL, 100, "SIM 4000 mV / OK"},
+        {3200, DRINK_POWER_LOW, 25, "SIM 3200 mV / LOW"},
+        {3000, DRINK_POWER_CRITICAL, 15, "SIM 3000 mV / CRIT"},
+        {2800, DRINK_POWER_CUTOFF, 15, "SIM 2800 mV / CUT (dry run)"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        tap(74 + i * 45, 47);
+        assert(command.kind == DIAG_EVENT_POWER_SIMULATION && command.power_simulation_mv == cases[i].millivolts);
+        assert(!lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, i + 1, LV_BTNMATRIX_CTRL_CHECKED));
+        backend.power_simulation_mv = command.power_simulation_mv;
+        if (i == 0) {
+            backend.power = (drink_power_view_t){ .quality = DRINK_POWER_WAITING };
+            frame(40);
+            assert(strcmp(lv_label_get_text(power), "SIM 4000 mV / WAIT") == 0 && pwm == baseline);
+        }
+        backend.power = (drink_power_view_t){
+            .terminal_mv = cases[i].millivolts, .quality = DRINK_POWER_VALID, .level = cases[i].level,
+        };
+        frame(40);
+        assert(lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, i + 1, LV_BTNMATRIX_CTRL_CHECKED));
+        assert(pwm == (cases[i].limit < baseline ? cases[i].limit : baseline));
+        assert(strcmp(lv_label_get_text(power), cases[i].status) == 0);
+        check_caption(cases[i].status, LV_FONT_DEFAULT, lv_obj_get_width(power));
+        check_caption(lv_btnmatrix_get_btn_text(diag_voltage_buttons, i + 1), LV_FONT_DEFAULT, 43);
+    }
+    assert(strstr(lv_label_get_text(diag_brightness_label), "Backlight 15% (slider ") != NULL);
+    check_caption(lv_label_get_text(diag_brightness_label), LV_FONT_DEFAULT, lv_obj_get_width(diag_brightness_label));
+    save_screen("power-simulated-cutoff");
+
+    tap(29, 47);
+    assert(command.kind == DIAG_EVENT_POWER_SIMULATION && command.power_simulation_mv == 0);
+    backend.power_simulation_mv = 0;
+    frame(40);
+    assert(lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, 0, LV_BTNMATRIX_CTRL_CHECKED));
+    assert(!lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, 4, LV_BTNMATRIX_CTRL_CHECKED));
+    assert(strcmp(lv_label_get_text(power), "ADC 2800 mV / CUT / SRC ?") == 0);
+    assert(pwm == baseline); /* The real ADC continues to use the diagnostic slider. */
+    backend.power = original_power;
+    frame(40);
+}
+
 /**
  * @brief Test gesture gating, feedback, settings, reminder preemption, and repeat timing.
  * @return Zero when all assertions pass.
@@ -794,7 +885,7 @@ int main(void)
     create_home();
     create_settings();
     create_alerts();
-    backend.settings = (drink_settings_t){60, DRINK_STYLE_GENTLE};
+    backend.settings = (drink_settings_t){60, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM};
     backend.app_stack_free = 1000;
     assert(drink_fsm_init(&fsm, 0, 600000) == DRINK_FSM_OK);
     frame(40);
@@ -902,7 +993,7 @@ int main(void)
     tap(200, 28);
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS);
-    tap(120, 105);
+    tap(64, 105);
     tap(205, 70);
     tap(120, 190);
     assert(draft.interval_minutes == 50 && draft.style == DRINK_STYLE_PLAYFUL);
@@ -987,12 +1078,25 @@ int main(void)
     test_today_display();
     tap(200, 28);
     assert(visible == DRINK_UI_SETTINGS);
-    tap(120, 105);
+    tap(64, 105);
     tap(205, 70);
     tap(120, 190);
 
+    assert(strcmp(lv_label_get_text(volume_label), "音量  中") == 0);
+    tap(120, 138);
+    assert(draft.volume == DRINK_VOLUME_HIGH);
+    tap(120, 138);
+    assert(draft.volume == DRINK_VOLUME_MUTED);
+    tap(120, 138);
+    assert(draft.volume == DRINK_VOLUME_LOW);
+    tap(120, 138);
+    assert(draft.volume == DRINK_VOLUME_MEDIUM);
+    tap(120, 138);
+    assert(draft.volume == DRINK_VOLUME_HIGH);
+    assert(strcmp(lv_label_get_text(volume_label), "音量  高") == 0);
     tap(120, 294);
     assert(command.kind == DIAG_EVENT_SAVE_SETTINGS && save_pending);
+    assert(command.settings.volume == DRINK_VOLUME_HIGH);
     backend.has_save_result = true;
     backend.save_sequence = command.sequence + 1;
     frame(35);
@@ -1016,7 +1120,7 @@ int main(void)
     assert(visible == DRINK_UI_HOME);
     tap(120, 220);
     tap(200, 28);
-    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50 && draft.volume == DRINK_VOLUME_HIGH);
     tap(206, 70);
     assert(draft.interval_minutes == 55);
 
@@ -1060,6 +1164,7 @@ int main(void)
     at(latest.drink.last_snooze_ms + 320);
     assert(screens[visible].pose.nod == 12 && screens[visible].pose.face == GUDU_NOD);
     assert(screens[visible].pose.fullness == 45 && screens[visible].pose.lift == 0);
+    assert(motion_trace.last_stage == MOTION_NOD && motion_trace.frames >= 2);
     save_screen("snoozed");
     at(latest.drink.last_snooze_ms + DRINK_UI_NOD_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 55);
@@ -1081,7 +1186,11 @@ int main(void)
     at(flow.feedback_start_ms + 650);
     assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift == 19);
     assert(screens[visible].pose.face == GUDU_HAPPY);
+    assert(motion_trace.last_stage == MOTION_JUMP);
     save_screen("confirmed");
+    at(flow.feedback_start_ms + 1200);
+    assert(screens[visible].pose.fullness == 100 && screens[visible].pose.lift == 9);
+    assert(motion_trace.last_stage == MOTION_SMALL_JUMP);
     at(flow.feedback_start_ms + DRINK_UI_CONFIRM_MS);
     assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 60 && latest.settings.interval_minutes == 50);
 
@@ -1090,6 +1199,7 @@ int main(void)
     report_memory(true);
     tap(193, 241);
     assert(pwm > 70);
+    test_power_simulation_ui();
     tap(60, 75);
     assert(command.kind == DIAG_EVENT_PING);
     unsigned before_stress = sends;
@@ -1102,10 +1212,22 @@ int main(void)
     assert(visible == DRINK_UI_DIAGNOSTIC && sends == before_stress);
     lv_mem_monitor_t after_pool;
     lv_mem_monitor(&after_pool);
+    /* Dynamic diagnostic captions can occupy a different allocation size at the end. */
+    assert(after_pool.free_size + 128 >= before_pool.free_size);
+    assert(after_pool.free_biggest_size + 128 >= before_pool.free_biggest_size);
+    assert(lv_mem_test() == LV_RES_OK);
     printf("drink_ui stress: %u transitions, LVGL used %zu -> %zu B, largest %zu -> %zu B\n",
            stress.drawn, (size_t)(before_pool.total_size - before_pool.free_size),
            (size_t)(after_pool.total_size - after_pool.free_size),
            (size_t)before_pool.free_biggest_size, (size_t)after_pool.free_biggest_size);
+    drink_power_view_t original_power = backend.power;
+    tap(164, 47);
+    assert(command.kind == DIAG_EVENT_POWER_SIMULATION && command.power_simulation_mv == 3000);
+    backend.power_simulation_mv = command.power_simulation_mv;
+    backend.power = (drink_power_view_t){
+        .terminal_mv = 3000, .quality = DRINK_POWER_VALID, .level = DRINK_POWER_CRITICAL,
+    };
+    frame(40);
     tap(64, 288);
     assert(command.kind == DIAG_EVENT_SHORT_MODE && command.short_mode && mode_pending);
     drink_fsm_t daily = fsm;
@@ -1114,19 +1236,26 @@ int main(void)
     backend.last_sequence = command.sequence;
     frame(35);
     assert(visible == DRINK_UI_HOME && !mode_pending);
-    assert(strcmp(lv_label_get_text(screens[visible].mode), "10 秒测试") == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].mode), "SIM / 10s") == 0);
+    assert(strcmp(lv_label_get_text(screens[visible].message), "请充电") == 0 && pwm == 15);
     save_screen("home-short");
     unsigned short_sends = sends;
     tap(120, 319);
     tap(120, 295);
     assert(visible == DRINK_UI_CONTROLS && sends == short_sends);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "SIM") == 0);
     save_screen("controls-short");
     tap(200, 28);
+    assert(strcmp(lv_label_get_text(screens[visible].calendar), "SIM") == 0);
     tap(205, 70);
     tap(120, 190);
     assert(draft.interval_minutes == 55 && draft.style == DRINK_STYLE_PLAYFUL);
     at(latest.drink.next_reminder_ms);
     assert(visible == DRINK_UI_REMINDER && pwm == 100);
+    assert(strcmp(lv_label_get_text(screens[visible].mode), "SIM / 10s") == 0);
+    check_caption(lv_label_get_text(screens[visible].mode), &drink_font_zh, lv_obj_get_width(screens[visible].mode));
+    assert(strcmp(lv_label_get_text(screens[visible].power), "请充电\n3.00 V") == 0);
+    save_screen("power-simulated-reminder");
     assert(screens[visible].pose.fullness == 65);
     assert(strcmp(lv_label_get_text(snooze_label), "15 秒后提醒") == 0);
     tap(120, 282);
@@ -1179,6 +1308,11 @@ int main(void)
     frame(35);
     assert(visible == DRINK_UI_DIAGNOSTIC && !mode_pending);
     assert(latest.settings.interval_minutes == 50 && latest.drink.interval_ms == 600000);
+    tap(29, 47);
+    assert(command.kind == DIAG_EVENT_POWER_SIMULATION && command.power_simulation_mv == 0);
+    backend.power_simulation_mv = 0;
+    backend.power = original_power;
+    frame(40);
 
     tap(180, 290);
     tap(35, 295);

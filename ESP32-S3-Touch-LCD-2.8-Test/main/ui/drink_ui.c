@@ -35,6 +35,11 @@ LV_FONT_DECLARE(drink_font_clock);
 #define CONTROLS_REPEAT_RADIUS_PX 24
 #define SETTINGS_BACK_SETTLE_US 120000
 
+static const char *diag_voltage_map[] = {"ADC", "4.0V", "3.2V", "3.0V", "2.8V", ""};
+static const uint16_t diag_voltages[] = {0, 4000, 3200, 3000, 2800};
+_Static_assert(sizeof(diag_voltage_map) / sizeof(diag_voltage_map[0]) ==
+               sizeof(diag_voltages) / sizeof(diag_voltages[0]) + 1, "Voltage selector map size");
+
 typedef enum {
     UI_OPEN_SETTINGS,
     UI_BACK_CONTROLS,
@@ -48,6 +53,7 @@ typedef enum {
     UI_STYLE_GENTLE,
     UI_STYLE_PLAYFUL,
     UI_STYLE_BRIEF,
+    UI_VOLUME_NEXT,
     UI_PING,
     UI_BURST,
     UI_SHORT_MODE,
@@ -115,6 +121,7 @@ static uint32_t shutdown_pending;
 static bool save_pending;
 static bool mode_pending;
 static lv_obj_t *style_button[DRINK_STYLE_COUNT];
+static lv_obj_t *volume_label;
 static lv_obj_t *interval_label;
 static lv_obj_t *today_count;
 static lv_obj_t *today_amount;
@@ -168,6 +175,8 @@ static lv_obj_t *diag_events_label;
 static lv_obj_t *diag_timing;
 static lv_obj_t *diag_stack;
 static lv_obj_t *diag_short_label;
+static lv_obj_t *diag_brightness_label;
+static lv_obj_t *diag_voltage_buttons;
 static lv_obj_t *snooze_label;
 static lv_obj_t *clock_hint;
 static lv_obj_t *clock_action;
@@ -295,12 +304,29 @@ static void set_static_text(lv_obj_t *label, const char *text)
 }
 
 /**
- * @brief Show the interval, selected style, and its preview from the unsaved draft.
+ * @brief Update a label from a temporary string only when its content changes.
+ * @param[in] view Target label.
+ * @param[in] text Temporary string to copy.
+ */
+static void set_changed_text(lv_obj_t *view, const char *text)
+{
+    if (strcmp(lv_label_get_text(view), text) != 0) lv_label_set_text(view, text);
+}
+
+/**
+ * @brief Show the interval, volume, style and its preview from the unsaved draft.
  */
 static void show_draft(void)
 {
+    static const char *const volume_text[DRINK_VOLUME_COUNT] = {
+        [DRINK_VOLUME_MEDIUM] = "音量  中",
+        [DRINK_VOLUME_LOW] = "音量  低",
+        [DRINK_VOLUME_HIGH] = "音量  高",
+        [DRINK_VOLUME_MUTED] = "音量  静音",
+    };
     screen_t *settings = &screens[DRINK_UI_SETTINGS];
     lv_label_set_text_fmt(interval_label, "%u 分钟", (unsigned)draft.interval_minutes);
+    set_static_text(volume_label, volume_text[draft.volume]);
     for (unsigned i = 0; i < DRINK_STYLE_COUNT; ++i) {
         if ((drink_style_t)i == draft.style) lv_obj_add_state(style_button[i], LV_STATE_CHECKED);
         else lv_obj_clear_state(style_button[i], LV_STATE_CHECKED);
@@ -706,6 +732,16 @@ static void click_control(lv_event_t *event)
     case UI_STYLE_BRIEF:
         draft.style = (drink_style_t)(control - UI_STYLE_GENTLE);
         break;
+    case UI_VOLUME_NEXT: {
+        static const drink_volume_t next[DRINK_VOLUME_COUNT] = {
+            [DRINK_VOLUME_MEDIUM] = DRINK_VOLUME_HIGH,
+            [DRINK_VOLUME_HIGH] = DRINK_VOLUME_MUTED,
+            [DRINK_VOLUME_MUTED] = DRINK_VOLUME_LOW,
+            [DRINK_VOLUME_LOW] = DRINK_VOLUME_MEDIUM,
+        };
+        draft.volume = next[draft.volume];
+        break;
+    }
     default:
         draft.interval_minutes = (uint8_t)(control - UI_MINUTES);
         break;
@@ -1118,7 +1154,8 @@ static void create_settings(void)
     static const unsigned presets[] = {30, 45, 60, 75, 90, 120};
     static const char *const minutes[] = {"30", "45", "60", "75", "90", "120"};
     for (unsigned i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i)
-        button(root, minutes[i], 10 + (i % 3) * 75, 93 + (i / 3) * 32, 70, 29, UI_MINUTES + presets[i], false);
+        button(root, minutes[i], 10 + i * 37, 93, 35, 29, UI_MINUTES + presets[i], false);
+    volume_label = lv_obj_get_child(button(root, "", 55, 124, 130, 29, UI_VOLUME_NEXT, false), 0);
     label(root, "提醒风格", 0, 155, 240, NULL);
     style_button[DRINK_STYLE_GENTLE] = button(root, "温柔", 10, 177, 70, 34, UI_STYLE_GENTLE, false);
     style_button[DRINK_STYLE_PLAYFUL] = button(root, "俏皮", 85, 177, 70, 34, UI_STYLE_PLAYFUL, false);
@@ -1221,13 +1258,61 @@ static void show_touch(lv_event_t *event)
 }
 
 /**
+ * @brief Compute the diagnostic PWM target from its slider and simulated power state.
+ * @return Active brightness in percent.
+ */
+static unsigned diagnostic_backlight(void)
+{
+    if (latest.power_simulation_mv && drink_power_economy(latest.power)) {
+        unsigned limit = latest.power.level == DRINK_POWER_LOW ? 25 : 15;
+        return diagnostic_brightness < limit ? diagnostic_brightness : limit;
+    }
+    return diagnostic_brightness;
+}
+
+/** @brief Show the active diagnostic PWM target and the slider setting when capped. */
+static void update_diagnostic_brightness(void)
+{
+    unsigned active = diagnostic_backlight();
+    char text[44];
+    if (active < diagnostic_brightness) {
+        snprintf(text, sizeof(text), "Backlight %u%% (slider %u%%)", active, diagnostic_brightness);
+    } else {
+        snprintf(text, sizeof(text), "Backlight %u%%", active);
+    }
+    set_changed_text(diag_brightness_label, text);
+}
+
+/**
  * @brief Apply a diagnostic slider change on the UI task.
- * @param[in] event LVGL value change with the brightness label as user data.
+ * @param[in] event LVGL value change on the brightness slider.
  */
 static void brightness_changed(lv_event_t *event)
 {
     diagnostic_brightness = lv_slider_get_value(lv_event_get_target(event));
-    lv_label_set_text_fmt(lv_event_get_user_data(event), "Brightness %u%%", diagnostic_brightness);
+    update_diagnostic_brightness();
+}
+
+/**
+ * @brief Queue the voltage selected by a complete, stationary diagnostic tap.
+ * @param[in] event Short click on the voltage selector.
+ */
+static void select_diagnostic_voltage(lv_event_t *event)
+{
+    if (flow.page != DRINK_UI_DIAGNOSTIC || visible != DRINK_UI_DIAGNOSTIC ||
+        latest.drink.round == 0 || mode_pending || stress.active || !is_stationary_touch(event)) return;
+    uint16_t selected = lv_btnmatrix_get_selected_btn(lv_event_get_target(event));
+    if (selected >= sizeof(diag_voltages) / sizeof(diag_voltages[0])) return;
+    int64_t now_us = esp_timer_get_time();
+    flow.activity_ms = now_us / 1000;
+    diag_event_t request = {
+        .kind = DIAG_EVENT_POWER_SIMULATION,
+        .sequence = ++sequence,
+        .sent_us = now_us,
+        .power_simulation_mv = diag_voltages[selected],
+    };
+    bool sent = xQueueSend(diag_events, &request, 0) == pdPASS;
+    set_static_text(screens[DRINK_UI_DIAGNOSTIC].status, sent ? "" : "Queue full, try again");
 }
 
 /**
@@ -1237,19 +1322,35 @@ static void create_diagnostics(void)
 {
     screen_t *diag = &screens[DRINK_UI_DIAGNOSTIC];
     lv_obj_t *root = make_screen(DRINK_UI_DIAGNOSTIC);
-    diag->power = label(root, "BAT -- / source unknown", 0, 8, 240, NULL);
+    diag->power = label(root, "BAT -- / source unknown", 0, 4, 240, NULL);
     const uint32_t colors[] = {0xFF0000, 0x00FF00, 0x0000FF};
     for (unsigned i = 0; i < sizeof(colors) / sizeof(colors[0]); ++i) {
         lv_obj_t *strip = lv_obj_create(root);
         lv_obj_remove_style_all(strip);
         lv_obj_clear_flag(strip, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_pos(strip, 24 + i * 66, 37);
-        lv_obj_set_size(strip, 60, 15);
+        lv_obj_set_pos(strip, 24 + i * 66, 23);
+        lv_obj_set_size(strip, 60, 6);
         lv_obj_set_style_bg_opa(strip, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(strip, lv_color_hex(colors[i]), 0);
     }
-    button(root, "SEND", 12, 61, 104, 34, UI_PING, false);
-    button(root, "FILL", 124, 61, 104, 34, UI_BURST, false);
+    diag_voltage_buttons = lv_btnmatrix_create(root);
+    lv_obj_remove_style_all(diag_voltage_buttons);
+    lv_obj_set_pos(diag_voltage_buttons, 8, 33);
+    lv_obj_set_size(diag_voltage_buttons, 223, 29);
+    lv_obj_set_style_pad_column(diag_voltage_buttons, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(diag_voltage_buttons, 11, LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(diag_voltage_buttons, LV_OPA_COVER, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(diag_voltage_buttons, lv_color_hex(COLOR_BUTTON), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(diag_voltage_buttons, lv_color_hex(0x98D2E4), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(diag_voltage_buttons, lv_color_hex(0xA6D8E9), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_btnmatrix_set_map(diag_voltage_buttons, diag_voltage_map);
+    lv_btnmatrix_set_btn_ctrl_all(diag_voltage_buttons, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
+    lv_btnmatrix_set_one_checked(diag_voltage_buttons, true);
+    lv_obj_add_event_cb(diag_voltage_buttons, press, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(diag_voltage_buttons, reject_touch_drag, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(diag_voltage_buttons, select_diagnostic_voltage, LV_EVENT_SHORT_CLICKED, NULL);
+    button(root, "SEND", 12, 67, 104, 30, UI_PING, false);
+    button(root, "FILL", 124, 67, 104, 30, UI_BURST, false);
     diag->status = label(root, "", 0, 100, 240, NULL);
     diag_events_label = label(root, "", 0, 119, 240, NULL);
     diag_timing = label(root, "", 0, 138, 240, NULL);
@@ -1258,14 +1359,14 @@ static void create_diagnostics(void)
     button(root, "PERF", 163, 175, 65, 25, UI_STRESS, false);
     lv_obj_add_event_cb(root, show_touch, LV_EVENT_PRESSED, coords);
 
-    lv_obj_t *brightness = label(root, "Brightness 70%", 0, 205, 240, NULL);
+    diag_brightness_label = label(root, "", 0, 205, 240, NULL);
     lv_obj_t *slider = lv_slider_create(root);
     lv_slider_set_range(slider, 10, 100);
     lv_slider_set_value(slider, diagnostic_brightness, LV_ANIM_OFF);
     lv_obj_set_pos(slider, 26, 235);
     lv_obj_set_size(slider, 188, 13);
-    lv_label_set_text_fmt(brightness, "Brightness %u%%", diagnostic_brightness);
-    lv_obj_add_event_cb(slider, brightness_changed, LV_EVENT_VALUE_CHANGED, brightness);
+    update_diagnostic_brightness();
+    lv_obj_add_event_cb(slider, brightness_changed, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_t *test = button(root, latest.short_mode ? "END 10s" : "START 10s", 12, 270, 112, 38, UI_SHORT_MODE, true);
     diag_short_label = lv_obj_get_child(test, 0);
     button(root, "BACK", 134, 270, 94, 38, UI_BACK_SETTINGS, false);
@@ -1535,9 +1636,16 @@ static void show_page(lv_indev_t *pointer)
         } else {
             create_history_editor();
         }
+    } else if (flow.page == DRINK_UI_DIAGNOSTIC) {
+        prepare_settings_subpage(DRINK_UI_DIAGNOSTIC);
     }
     visible = flow.page;
     lv_scr_load(screens[visible].root);
+    if (previous == DRINK_UI_DIAGNOSTIC && !stress_switch) {
+        /* Return the diagnostic widgets to the pool before drawing another page. */
+        lv_obj_del(screens[previous].root);
+        screens[previous] = (screen_t){0};
+    }
     int64_t page_us = esp_timer_get_time();
     if (previous == DRINK_UI_CONFIRMED || previous == DRINK_UI_SNOOZED) report_motion(previous);
     bool touch_switch = !stress_switch && touch_destination == visible && touch_input_us > 0 &&
@@ -1619,16 +1727,6 @@ static void update_clock_page(int64_t now_ms)
     else lv_obj_clear_state(clock_back, LV_STATE_DISABLED);
     set_static_text(lv_obj_get_child(clock_back, 0), active ? "取消" : "返回");
     set_static_text(lv_obj_get_child(clock_action, 0), has_candidate ? "确认校时" : "开启蓝牙");
-}
-
-/**
- * @brief Update a label from a temporary string only when its content changes.
- * @param[in] view Target label.
- * @param[in] text Temporary string to copy.
- */
-static void set_changed_text(lv_obj_t *view, const char *text)
-{
-    if (strcmp(lv_label_get_text(view), text) != 0) lv_label_set_text(view, text);
 }
 
 /**
@@ -1836,6 +1934,14 @@ static void update_diagnostic_metrics(int64_t now_ms)
                          (unsigned long long)latest.drink.confirmed_count, left);
     lv_label_set_text_fmt(diag_events_label, "T %lus  Done %lu  Seq %lu", (unsigned long)latest.seconds,
                          (unsigned long)latest.processed, (unsigned long)latest.last_sequence);
+    for (unsigned i = 0; i < sizeof(diag_voltages) / sizeof(diag_voltages[0]); ++i) {
+        if (diag_voltages[i] == latest.power_simulation_mv &&
+            !lv_btnmatrix_has_btn_ctrl(diag_voltage_buttons, i, LV_BTNMATRIX_CTRL_CHECKED)) {
+            lv_btnmatrix_set_btn_ctrl(diag_voltage_buttons, i, LV_BTNMATRIX_CTRL_CHECKED);
+            break;
+        }
+    }
+    update_diagnostic_brightness();
 }
 
 /**
@@ -1888,14 +1994,19 @@ static void update_power_text(lv_obj_t *view)
     }
     if (visible == DRINK_UI_DIAGNOSTIC) {
         char text[40];
+        const char *level = battery.quality != DRINK_POWER_VALID ? "WAIT" :
+                            battery.level == DRINK_POWER_CUTOFF ? "CUT" :
+                            battery.level == DRINK_POWER_CRITICAL ? "CRIT" :
+                            battery.level == DRINK_POWER_LOW ? "LOW" : "OK";
         const char *source = battery.source == DRINK_POWER_SOURCE_EXTERNAL ? "EXT" :
                              battery.source == DRINK_POWER_SOURCE_BATTERY ? "BAT" :
                              battery.source == DRINK_POWER_SOURCE_NO_BATTERY ? "EMPTY" : "?";
-        if (battery.quality == DRINK_POWER_VALID) {
-            const char *level = battery.level == DRINK_POWER_CUTOFF ? "CUT" :
-                                battery.level == DRINK_POWER_CRITICAL ? "CRIT" :
-                                battery.level == DRINK_POWER_LOW ? "LOW" : "OK";
-            snprintf(text, sizeof(text), "BAT %u mV / %s / SRC %s", (unsigned)battery.terminal_mv, level, source);
+        if (latest.power_simulation_mv) {
+            bool dry_run = latest.power_simulation_mv == 2800 || battery.level == DRINK_POWER_CUTOFF;
+            snprintf(text, sizeof(text), "SIM %u mV / %s%s", (unsigned)latest.power_simulation_mv, level,
+                     dry_run ? " (dry run)" : "");
+        } else if (battery.quality == DRINK_POWER_VALID) {
+            snprintf(text, sizeof(text), "ADC %u mV / %s / SRC %s", (unsigned)battery.terminal_mv, level, source);
         } else {
             snprintf(text, sizeof(text), "BAT -- / ADC %d / SRC %s", battery.quality, source);
         }
@@ -1933,9 +2044,15 @@ static void update_text(int64_t now_ms)
 {
     screen_t *view = &screens[visible];
     if (view->power != NULL) update_power_text(view->power);
-    if (view->mode != NULL) set_static_text(view->mode, latest.short_mode ? "10 秒测试" : "");
+    if (view->mode != NULL) {
+        const char *mode = latest.power_simulation_mv ? (latest.short_mode ? "SIM / 10s" : "SIM") :
+                           latest.short_mode ? "10 秒测试" : "";
+        set_static_text(view->mode, mode);
+    }
     if (view->calendar != NULL) {
-        if (latest.clock.valid) {
+        if (latest.power_simulation_mv && (visible == DRINK_UI_CONTROLS || visible == DRINK_UI_SETTINGS)) {
+            set_static_text(view->calendar, "SIM");
+        } else if (latest.clock.valid) {
             update_calendar(view->calendar, latest.clock.local, visible == DRINK_UI_CONTROLS,
                             visible == DRINK_UI_CLOCK);
         } else {
@@ -2065,7 +2182,7 @@ static void update_backlight(void)
         target = latest.drink.bright ? 100 : 35;
         break;
     case DRINK_UI_DIAGNOSTIC:
-        target = diagnostic_brightness;
+        target = diagnostic_backlight();
         break;
     case DRINK_UI_HOME:
         break;

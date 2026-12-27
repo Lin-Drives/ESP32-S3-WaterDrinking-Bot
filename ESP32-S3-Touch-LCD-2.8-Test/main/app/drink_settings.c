@@ -1,5 +1,5 @@
 /** @file
- * @brief Store both user settings in a single versioned NVS value.
+ * @brief Store reminder settings in a single versioned NVS value.
  */
 #include "esp_log.h"
 #include "nvs.h"
@@ -10,12 +10,15 @@
 #define SETTINGS_NAMESPACE "drink"
 #define SETTINGS_KEY "settings"
 #define SETTINGS_MAGIC UINT8_C(0xD7)
-#define SETTINGS_VERSION UINT8_C(1)
+#define SETTINGS_VERSION_LEGACY UINT8_C(1)
+#define SETTINGS_VERSION_VOLUME UINT8_C(2)
+
+_Static_assert(DRINK_STYLE_COUNT <= 16 && DRINK_VOLUME_COUNT <= 16, "Settings fields must fit in four bits");
 
 static const char *TAG = "drink_settings";
 
 /**
- * @brief Validate the supported interval steps and reminder styles.
+ * @brief Validate the supported interval steps, reminder styles, and volume levels.
  * @param[in] settings Candidate user settings.
  * @return True if every field is supported by this firmware.
  */
@@ -24,18 +27,20 @@ static bool valid_settings(drink_settings_t settings)
     return settings.interval_minutes >= DRINK_SETTINGS_MIN_MINUTES &&
            settings.interval_minutes <= DRINK_SETTINGS_MAX_MINUTES &&
            settings.interval_minutes % DRINK_SETTINGS_STEP_MINUTES == 0 &&
-           settings.style >= DRINK_STYLE_GENTLE && settings.style < DRINK_STYLE_COUNT;
+           settings.style >= DRINK_STYLE_GENTLE && settings.style < DRINK_STYLE_COUNT &&
+           settings.volume >= DRINK_VOLUME_MEDIUM && settings.volume < DRINK_VOLUME_COUNT;
 }
 
 /**
  * @brief Pack settings as four fixed bytes, independent of C structure padding.
  * @param[in] settings Validated settings.
- * @return Value holding magic, version, style, and interval from high to low byte.
+ * @return Value holding magic, version, packed volume and style, and interval.
  */
 static uint32_t encode(drink_settings_t settings)
 {
-    return (uint32_t)SETTINGS_MAGIC << 24 | (uint32_t)SETTINGS_VERSION << 16 |
-           (uint32_t)settings.style << 8 | settings.interval_minutes;
+    uint8_t version = settings.volume == DRINK_VOLUME_MEDIUM ? SETTINGS_VERSION_LEGACY : SETTINGS_VERSION_VOLUME;
+    return (uint32_t)SETTINGS_MAGIC << 24 | (uint32_t)version << 16 |
+           (uint32_t)settings.volume << 12 | (uint32_t)settings.style << 8 | settings.interval_minutes;
 }
 
 /**
@@ -47,10 +52,14 @@ static uint32_t encode(drink_settings_t settings)
 static drink_settings_load_result_t decode(drink_settings_store_t *store, uint32_t record)
 {
     if ((uint8_t)(record >> 24) != SETTINGS_MAGIC) return DRINK_SETTINGS_DEFAULT_INVALID;
-    if ((uint8_t)(record >> 16) != SETTINGS_VERSION) return DRINK_SETTINGS_DEFAULT_VERSION;
+    uint8_t version = (uint8_t)(record >> 16);
+    uint8_t fields = (uint8_t)(record >> 8);
+    if (version != SETTINGS_VERSION_LEGACY && version != SETTINGS_VERSION_VOLUME)
+        return DRINK_SETTINGS_DEFAULT_VERSION;
     drink_settings_t settings = {
         .interval_minutes = (uint8_t)record,
-        .style = (drink_style_t)(uint8_t)(record >> 8),
+        .style = (drink_style_t)(version == SETTINGS_VERSION_LEGACY ? fields : fields & 0x0f),
+        .volume = version == SETTINGS_VERSION_LEGACY ? DRINK_VOLUME_MEDIUM : (drink_volume_t)(fields >> 4),
     };
     if (!valid_settings(settings)) return DRINK_SETTINGS_DEFAULT_INVALID;
     store->active = settings;
@@ -64,7 +73,7 @@ static drink_settings_load_result_t decode(drink_settings_store_t *store, uint32
 void drink_settings_load(drink_settings_store_t *store)
 {
     *store = (drink_settings_store_t){
-        .active = { DRINK_SETTINGS_DEFAULT_MINUTES, DRINK_STYLE_GENTLE },
+        .active = { DRINK_SETTINGS_DEFAULT_MINUTES, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM },
         .load_result = DRINK_SETTINGS_DEFAULT_UNAVAILABLE,
     };
     esp_err_t err = nvs_flash_init();
@@ -105,7 +114,7 @@ drink_settings_save_result_t drink_settings_save(drink_settings_store_t *store, 
         store->load_result == DRINK_SETTINGS_DEFAULT_VERSION)
         return DRINK_SETTINGS_WRITE_UNAVAILABLE;
     if (!store->needs_repair && proposed.interval_minutes == store->active.interval_minutes &&
-        proposed.style == store->active.style)
+        proposed.style == store->active.style && proposed.volume == store->active.volume)
         return DRINK_SETTINGS_UNCHANGED;
 
     nvs_handle_t handle;

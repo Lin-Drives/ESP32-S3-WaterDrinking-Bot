@@ -1,7 +1,7 @@
 menu "Example Configuration"
     config LV_MEM_SIZE_KILOBYTES
         int "Size of the memory used by `lv_mem_alloc` in kilobytes (>= 2kB)"
-        default 48
+        default 52
             
     config LV_USE_DEMO_KEYPAD_AND_ENCODER
         bool "Demonstrate the usage of encoder and keyboard"
@@ -54,4 +54,12 @@ menu "Water reminder"
             the board then turns off. USB may keep the board running, in
             which case the latch is restored. Second undervoltage at 2.8 V
             can still release the latch without this option.
+
+    config GUDU_MIC_DIAGNOSTIC
+        bool "Probe INMP441 microphone levels"
+        default n
+        help
+            Read the left I2S slot on GPIO18 (BCLK), GPIO15 (WS) and
+            GPIO44 (data). Reports aggregate levels on the serial console.
+            Use USB Serial/JTAG and leave an external UART adapter unplugged.
 endmenu

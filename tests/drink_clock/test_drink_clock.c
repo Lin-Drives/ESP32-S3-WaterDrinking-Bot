@@ -174,6 +174,54 @@ static void test_rtc(void)
 }
 
 /**
+ * @brief Verify repeat approvals and recovery after loss of the RTC validity marker.
+ */
+static void test_repeat_sync(void)
+{
+    drink_datetime_t first = { .date = {2026, 12, 26}, .hour = 9, .second = 5 };
+    drink_datetime_t second = { .date = {2026, 12, 26}, .hour = 8, .second = 59 };
+    drink_datetime_t approved;
+    drink_datetime_t actual;
+    drink_clock_sync_t sync;
+    drink_clock_open(&sync, 1, 1000);
+    assert(drink_clock_propose(&sync, first, 1100));
+    assert(drink_clock_confirm(&sync, 1, 2100, &approved));
+    assert(drink_rtc_write(approved, &actual) == ESP_OK);
+    assert(actual.hour == 9 && actual.minute == 0 && actual.second == 6);
+
+    uint8_t first_registers[sizeof(registers)];
+    memcpy(first_registers, registers, sizeof(registers));
+    drink_clock_open(&sync, 2, 3000);
+    assert(drink_clock_propose(&sync, second, 3100));
+    drink_clock_close(&sync, DRINK_CLOCK_IDLE);
+    assert(!drink_clock_propose(&sync, second, 3200));
+    assert(!drink_clock_confirm(&sync, 2, 3300, &approved));
+
+    drink_clock_open(&sync, 3, 4000);
+    assert(drink_clock_propose(&sync, second, 4100));
+    const int64_t deadline_ms = sync.deadline_ms;
+    assert(!drink_clock_confirm(&sync, 3, deadline_ms, &approved));
+    drink_clock_close(&sync, DRINK_CLOCK_EXPIRED);
+    assert(memcmp(first_registers, registers, sizeof(registers)) == 0);
+    assert(drink_rtc_read(&actual) == ESP_OK && actual.second == 6);
+
+    drink_clock_open(&sync, 4, deadline_ms + 100);
+    assert(!drink_clock_propose(&sync, second, deadline_ms));
+    assert(drink_clock_propose(&sync, second, deadline_ms + 100));
+    assert(!drink_clock_confirm(&sync, 3, deadline_ms + 1100, &approved));
+    assert(drink_clock_confirm(&sync, 4, deadline_ms + 1100, &approved));
+    assert(drink_rtc_write(approved, &actual) == ESP_OK);
+    assert(actual.hour == 8 && actual.minute == 1 && actual.second == 0);
+
+    /* Model lost RTC RAM with otherwise plausible calendar registers. */
+    registers[3] = 0;
+    assert(drink_rtc_init() == ESP_OK);
+    assert(drink_rtc_read(&actual) == ESP_ERR_INVALID_STATE);
+    assert(drink_rtc_write(approved, &actual) == ESP_OK);
+    assert(drink_rtc_read(&actual) == ESP_OK && actual.hour == 8 && actual.minute == 1);
+}
+
+/**
  * @brief Run clock and RTC regressions with sanitizer checks.
  * @return Zero after all assertions pass.
  */
@@ -182,6 +230,7 @@ int main(void)
     test_calendar();
     test_window();
     test_rtc();
+    test_repeat_sync();
     puts("drink_clock: calendar, approval and RTC fault cases passed");
     return 0;
 }

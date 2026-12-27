@@ -22,9 +22,18 @@ typedef enum {
     DRINK_STYLE_COUNT,
 } drink_style_t;
 
+typedef enum {
+    DRINK_VOLUME_MEDIUM = 0,
+    DRINK_VOLUME_LOW,
+    DRINK_VOLUME_HIGH,
+    DRINK_VOLUME_MUTED,
+    DRINK_VOLUME_COUNT,
+} drink_volume_t;
+
 typedef struct {
     uint8_t interval_minutes;
     drink_style_t style;
+    drink_volume_t volume;
 } drink_settings_t;
 
 typedef enum {
@@ -59,7 +68,7 @@ typedef struct {
 void drink_settings_load(drink_settings_store_t *store);
 
 /**
- * @brief Validate and persist both settings together, then update the active values.
+ * @brief Validate and persist the settings together, then update the active values.
  * @param[in,out] store Settings initialized by drink_settings_load().
  * @param[in] proposed User settings to save.
  * @return Save outcome. An error leaves the in-memory active values unchanged.

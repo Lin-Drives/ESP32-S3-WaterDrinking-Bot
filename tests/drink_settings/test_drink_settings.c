@@ -96,22 +96,22 @@ static struct {
 } clock_fixture;
 
 static const scripted_step_t script[] = {
-    { .seconds = 2400, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 1, .settings = {45, DRINK_STYLE_GENTLE} } },
-    { .seconds = 2401, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 2, .settings = {45, DRINK_STYLE_PLAYFUL} } },
+    { .seconds = 2400, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 1, .settings = {45, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM} } },
+    { .seconds = 2401, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 2, .settings = {45, DRINK_STYLE_PLAYFUL, DRINK_VOLUME_MEDIUM} } },
     { .seconds = 2402, .timeout = true },
     { .seconds = 2403, .write_error = ESP_FAIL,
-      .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 3, .settings = {10, DRINK_STYLE_BRIEF} } },
+      .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 3, .settings = {10, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM} } },
     { .seconds = 2404, .event = { .kind = DIAG_EVENT_PING, .sequence = 4 } },
     { .seconds = 2405, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 5, .short_mode = true } },
     { .seconds = 2406, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 6, .round = 1 } },
     { .seconds = 2415, .timeout = true },
     { .seconds = 2416, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 7, .round = 1, .short_mode = true } },
     { .seconds = 2417, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 8,
-                                .settings = {120, DRINK_STYLE_BRIEF}, .short_mode = true } },
+                                .settings = {120, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM}, .short_mode = true } },
     { .seconds = 2426, .timeout = true },
     { .seconds = 2427, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 9, .round = 2, .short_mode = true } },
     { .seconds = 2428, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 10, .short_mode = false } },
-    { .seconds = 2429, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 11, .settings = {120, DRINK_STYLE_BRIEF} } },
+    { .seconds = 2429, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 11, .settings = {120, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM} } },
 };
 
 #define SCRIPT_LENGTH (sizeof(script) / sizeof(script[0]))
@@ -170,6 +170,8 @@ static int64_t clock_us;
 #define SNAPSHOT_LIMIT 32
 
 static diag_snapshot_t snapshots[SNAPSHOT_LIMIT];
+static unsigned voice_requests;
+static drink_volume_t last_voice_volume;
 static unsigned timer_writes_by_snapshot[SNAPSHOT_LIMIT];
 static jmp_buf stop_task;
 
@@ -180,6 +182,7 @@ static struct {
     bool released;
     unsigned release_count;
     unsigned restore_count;
+    unsigned simulated_cutoff_logs;
 } power_fixture;
 
 /** @brief Keep fixture measurements independent from ADC initialization. */
@@ -508,15 +511,28 @@ const char *esp_err_to_name(esp_err_t err)
     return "test error";
 }
 
-/** @brief Discard logs while retaining compiler format checking.
+/** @brief Count successful simulated cutoffs and verify that their timer is durable.
  * @param[in] tag Unused tag.
- * @param[in] format Unused format.
+ * @param[in] format Log message format.
  * @param[in] ... Unused values.
  */
 void test_log(const char *tag, const char *format, ...)
 {
     (void)tag;
-    (void)format;
+    if (strstr(format, "would release GPIO7") != NULL) {
+        assert(flash.has_timer && !power_fixture.released && flash.staged_key == STAGE_NONE);
+        ++power_fixture.simulated_cutoff_logs;
+    }
+}
+
+/**
+ * @brief Capture a playback request without creating an audio task.
+ * @param[in] volume Requested playback level.
+ */
+void drink_voice_announce(drink_volume_t volume)
+{
+    last_voice_volume = volume;
+    ++voice_requests;
 }
 
 /** @brief Read the time of the current script step.
@@ -677,23 +693,28 @@ static void storage(void)
     assert(store.active.interval_minutes == 60 && store.active.style == DRINK_STYLE_GENTLE);
     assert(drink_settings_save(&store, store.active) == DRINK_SETTINGS_UNCHANGED && flash.writes == 0);
 
-    const drink_settings_t invalid[] = {{0, 0}, {9, 0}, {11, 0}, {121, 0}, {60, DRINK_STYLE_COUNT}};
+    const drink_settings_t invalid[] = {
+        {0, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM}, {9, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM},
+        {11, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM}, {121, DRINK_STYLE_GENTLE, DRINK_VOLUME_MEDIUM},
+        {60, DRINK_STYLE_COUNT, DRINK_VOLUME_MEDIUM}, {60, DRINK_STYLE_GENTLE, DRINK_VOLUME_COUNT},
+    };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
         assert(drink_settings_save(&store, invalid[i]) == DRINK_SETTINGS_INVALID);
     assert(flash.writes == 0);
 
-    assert(drink_settings_save(&store, (drink_settings_t){10, DRINK_STYLE_PLAYFUL}) == DRINK_SETTINGS_SAVED);
+    assert(drink_settings_save(&store, (drink_settings_t){10, DRINK_STYLE_PLAYFUL, DRINK_VOLUME_MEDIUM}) == DRINK_SETTINGS_SAVED);
     assert(flash.stored == UINT32_C(0xD701010A));
     drink_settings_load(&store);
     assert(store.load_result == DRINK_SETTINGS_LOADED && store.active.interval_minutes == 10);
+    assert(store.active.volume == DRINK_VOLUME_MEDIUM);
     flash.commit_error = ESP_FAIL;
-    assert(drink_settings_save(&store, (drink_settings_t){120, DRINK_STYLE_BRIEF}) == DRINK_SETTINGS_WRITE_FAILED);
+    assert(drink_settings_save(&store, (drink_settings_t){120, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM}) == DRINK_SETTINGS_WRITE_FAILED);
     assert(store.active.interval_minutes == 10 && store.active.style == DRINK_STYLE_PLAYFUL);
     assert(flash.stored == UINT32_C(0xD701010A));
     flash.commit_error = ESP_OK;
     assert(drink_settings_save(&store, store.active) == DRINK_SETTINGS_SAVED && flash.writes == 3);
 
-    const uint32_t corrupt[] = { UINT32_C(0x0701013C), UINT32_C(0xD7010110), UINT32_C(0xD701033C) };
+    const uint32_t corrupt[] = { UINT32_C(0x0701013C), UINT32_C(0xD7010110), UINT32_C(0xD701033C), UINT32_C(0xD702403C) };
     for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); ++i) {
         flash.stored = corrupt[i];
         drink_settings_load(&store);
@@ -707,11 +728,11 @@ static void storage(void)
     drink_settings_load(&store);
     assert(store.load_result == DRINK_SETTINGS_DEFAULT_INVALID);
     flash.read_error = ESP_OK;
-    flash.stored = UINT32_C(0xD702013C);
+    flash.stored = UINT32_C(0xD703013C);
     drink_settings_load(&store);
     assert(store.load_result == DRINK_SETTINGS_DEFAULT_VERSION);
-    assert(drink_settings_save(&store, (drink_settings_t){90, DRINK_STYLE_PLAYFUL}) == DRINK_SETTINGS_WRITE_UNAVAILABLE);
-    assert(flash.stored == UINT32_C(0xD702013C));
+    assert(drink_settings_save(&store, (drink_settings_t){90, DRINK_STYLE_PLAYFUL, DRINK_VOLUME_MEDIUM}) == DRINK_SETTINGS_WRITE_UNAVAILABLE);
+    assert(flash.stored == UINT32_C(0xD703013C));
     flash.init_error = ESP_FAIL;
     drink_settings_load(&store);
     assert(store.load_result == DRINK_SETTINGS_DEFAULT_UNAVAILABLE);
@@ -788,7 +809,7 @@ static void timer_checkpoints(void)
     memset(&flash, 0, sizeof(flash));
     drink_settings_store_t settings;
     drink_settings_load(&settings);
-    assert(drink_settings_save(&settings, (drink_settings_t){60, DRINK_STYLE_BRIEF}) == DRINK_SETTINGS_SAVED);
+    assert(drink_settings_save(&settings, (drink_settings_t){60, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM}) == DRINK_SETTINGS_SAVED);
     uint32_t saved_settings = flash.stored;
 
     timeline = power_loss_script;
@@ -1375,6 +1396,108 @@ static void app_combined_intake_and_recovery(void)
     drink_confirmation_reopen(&confirmation);
 }
 
+/** @brief Keep a drink on its acceptance date when the confirmation commits after New Year. */
+static void app_confirmation_commit_after_midnight(void)
+{
+    static const scripted_step_t actions[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 1, .intake = {2000, 250} } },
+        { .seconds = 3600, .timeout = true, .calendar = { {2026, 12, 31}, 23, 59, 58 } },
+        { .seconds = 3601, .calendar = { {2026, 12, 31}, 23, 59, 59 },
+          .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 1 } },
+        { .seconds = 3602, .timeout = true, .calendar = { {2027, 1, 1}, 0, 0, 0 } },
+        { .seconds = 3603, .timeout = true },
+        { .seconds = 3604, .timeout = true },
+        { .seconds = 3605, .timeout = true },
+        { .seconds = 3606, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 3 } },
+        { .seconds = 3607, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 4,
+                                      .history = { .day_step = 1 } } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    clock_fixture.trusted = true;
+    clock_fixture.value = (drink_datetime_t){ {2026, 12, 31}, 22, 59, 58 };
+
+    run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+    assert(snapshots[2].drink.phase == DRINK_FSM_REMINDING);
+    assert(snapshots[3].record_status == DIAG_RECORD_WAITING && !snapshots[3].has_confirm_result);
+    assert(snapshots[4].clock.local.date.year == 2027 && !snapshots[4].has_confirm_result);
+    assert(snapshots[7].has_confirm_result && snapshots[7].confirm_sequence == 2 &&
+           snapshots[7].confirm_result == DRINK_FSM_OK);
+    assert(snapshots[7].drink.round == 2 && snapshots[7].drink.confirmed_count == 1 && flash.intent_writes == 1);
+    assert(snapshots[7].drink.next_reminder_ms == 7201000 && snapshots[7].pending_count == 0);
+    assert(snapshots[8].history.status == DIAG_HISTORY_READY && snapshots[8].history.day.count == 0);
+    assert(snapshots[8].today_available && snapshots[8].today.count == 0 && snapshots[8].today.total_ml == 0);
+    const diag_history_page_t *yesterday = &snapshots[9].history;
+    assert(yesterday->status == DIAG_HISTORY_READY && yesterday->day_index == 1);
+    assert(yesterday->date.year == 2026 && yesterday->date.month == 12 && yesterday->date.day == 31);
+    assert(yesterday->day.count == 1 && yesterday->day.total_ml == 250 && yesterday->row_count == 1);
+    assert(yesterday->rows[0].hour == 23 && yesterday->rows[0].minute == 59 && yesterday->rows[0].amount_ml == 250);
+}
+
+/** @brief Recover a durable daily snooze with an invalid RTC and preserve dated and pending history. */
+static void app_snooze_resume_without_rtc(void)
+{
+    static const scripted_step_t powered[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_SAVE_INTAKE, .sequence = 1, .intake = {2000, 150} } },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 1 } },
+        { .seconds = 3, .timeout = true },
+        { .seconds = 4, .timeout = true },
+        { .seconds = 5, .timeout = true },
+        { .seconds = 6, .timeout = true },
+        { .seconds = 3602, .timeout = true, .calendar = { {2027, 1, 1}, 0, 1, 2 } },
+        { .seconds = 3603, .event = { .kind = DIAG_EVENT_SNOOZE, .sequence = 3, .round = 2 } },
+        { .seconds = 3663, .timeout = true },
+        { .seconds = 3693, .timeout = true },
+    };
+    static const scripted_step_t rtc_unavailable[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 1 } },
+        { .seconds = 239, .timeout = true },
+        { .seconds = 240, .timeout = true },
+        { .seconds = 241, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 2, .round = 1 } },
+        { .seconds = 242, .timeout = true },
+        { .seconds = 243, .timeout = true },
+        { .seconds = 244, .timeout = true },
+        { .seconds = 245, .timeout = true },
+    };
+    static const scripted_step_t rtc_restored[] = {
+        { .seconds = 1, .timeout = true, .calendar = { {2027, 1, 1}, 0, 10, 0 } },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 2,
+                                   .history = { .day_step = 1 } } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    clock_fixture.trusted = true;
+    clock_fixture.value = (drink_datetime_t){ {2026, 12, 31}, 23, 1, 0 };
+    run_app_timeline(powered, sizeof(powered) / sizeof(powered[0]));
+    assert(snapshots[6].has_confirm_result && snapshots[6].confirm_result == DRINK_FSM_OK);
+    assert(snapshots[6].today_available && snapshots[6].today.total_ml == 150);
+    assert(snapshots[7].drink.phase == DRINK_FSM_REMINDING);
+    assert(snapshots[8].drink.phase == DRINK_FSM_SNOOZED && snapshots[8].drink.next_reminder_ms == 3903000);
+    assert(timer_writes_by_snapshot[9] == timer_writes_by_snapshot[8] + 1);
+    assert(timer_writes_by_snapshot[10] == timer_writes_by_snapshot[9]);
+    assert(snapshots[10].drink.next_reminder_ms - snapshots[10].drink.now_ms == 210000);
+
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    run_app_timeline(rtc_unavailable, sizeof(rtc_unavailable) / sizeof(rtc_unavailable[0]));
+    assert(!snapshots[0].clock.valid && snapshots[0].drink.phase == DRINK_FSM_SNOOZED);
+    assert(snapshots[0].drink.next_reminder_ms == 240000 && snapshots[0].drink.confirmed_count == 0);
+    assert(snapshots[1].history.status == DIAG_HISTORY_UNDATED && !snapshots[1].today_available);
+    assert(snapshots[2].drink.phase == DRINK_FSM_SNOOZED && snapshots[3].drink.phase == DRINK_FSM_REMINDING);
+    assert(!snapshots[8].clock.valid && snapshots[8].has_confirm_result && snapshots[8].confirm_result == DRINK_FSM_OK);
+    assert(snapshots[8].pending_count == 1 && snapshots[8].drink.next_reminder_ms == 3841000);
+    assert(flash.intent_writes == 2);
+
+    run_app_timeline(rtc_restored, sizeof(rtc_restored) / sizeof(rtc_restored[0]));
+    assert(!snapshots[0].clock.valid && snapshots[0].drink.next_reminder_ms == 3600000);
+    assert(snapshots[2].clock.valid && snapshots[2].history.status == DIAG_HISTORY_READY);
+    assert(snapshots[2].today_available && snapshots[2].today.count == 0 && snapshots[2].history.day.count == 0);
+    assert(snapshots[3].history.status == DIAG_HISTORY_READY && snapshots[3].history.day_index == 1);
+    assert(snapshots[3].history.day.count == 1 && snapshots[3].history.day.total_ml == 150);
+    assert(snapshots[3].pending_count == 1 && snapshots[3].drink.next_reminder_ms == 3600000);
+    assert(flash.intent_writes == 2);
+}
+
 /** @brief Verify paged history, stable correction identity, and storage recovery through the App. */
 static void app_history_pages_and_corrections(void)
 {
@@ -1496,7 +1619,7 @@ static void app_power_and_shutdown(void)
         { .seconds = 18, .shutdown_enabled = true,
           .event = { .kind = DIAG_EVENT_SHUTDOWN, .sequence = 8 } },
         { .seconds = 19, .power = { .quality = DRINK_POWER_READ_ERROR },
-          .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 9, .settings = {60, DRINK_STYLE_BRIEF} } },
+          .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 9, .settings = {60, DRINK_STYLE_BRIEF, DRINK_VOLUME_MEDIUM} } },
     };
     memset(&flash, 0, sizeof(flash));
     memset(&clock_fixture, 0, sizeof(clock_fixture));
@@ -1548,6 +1671,157 @@ static void app_low_voltage_cutoff(void)
     const scripted_step_t reboot[] = {{ .seconds = 1, .timeout = true }};
     run_app_timeline(reboot, 1);
     assert(snapshots[0].drink.next_reminder_ms > 0);
+
+    actions[0].timeout = false;
+    actions[0].event = (diag_event_t){ .kind = DIAG_EVENT_POWER_SIMULATION, .sequence = 1,
+                                       .power_simulation_mv = 4000 };
+    memset(&flash, 0, sizeof(flash));
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    power_fixture.sample = cutoff;
+    run_app_timeline(actions, 12);
+    assert(snapshots[0].power_simulation_mv == 0);
+    assert(snapshots[12].power_simulation_mv == 4000 && snapshots[12].power.terminal_mv == 4000);
+    assert(snapshots[12].power.quality == DRINK_POWER_VALID && snapshots[12].power.level == DRINK_POWER_NORMAL);
+    assert(snapshots[12].shutdown_result == DIAG_SHUTDOWN_STILL_POWERED);
+    assert(power_fixture.release_count == 1 && power_fixture.restore_count == 1);
+    assert(power_fixture.simulated_cutoff_logs == 0);
+}
+
+/**
+ * @brief Script healthy real ADC readings during simulated voltage changes.
+ * @param[out] steps One action per second, starting one second after boot.
+ * @param[in] length Number of scripted seconds.
+ */
+static void prepare_power_simulation(scripted_step_t *steps, size_t length)
+{
+    const drink_power_sample_t healthy = { DRINK_POWER_VALID, DRINK_POWER_SOURCE_EXTERNAL, 4100 };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    power_fixture.sample = healthy;
+    for (size_t i = 0; i < length; ++i) {
+        steps[i] = (scripted_step_t){ .seconds = (int64_t)i + 1, .timeout = true, .power = healthy };
+    }
+}
+
+/**
+ * @brief Select a simulated voltage at an existing script step.
+ * @param[in,out] step Script step that receives the event.
+ * @param[in] mv Simulated terminal voltage in millivolts, or zero for ADC.
+ */
+static void select_power_simulation(scripted_step_t *step, uint16_t mv)
+{
+    step->timeout = false;
+    step->event = (diag_event_t){ .kind = DIAG_EVENT_POWER_SIMULATION, .sequence = (uint32_t)step->seconds,
+                                  .power_simulation_mv = mv };
+}
+
+/** @brief Verify both warning levels, preset validation, and immediate return to a current real ADC view. */
+static void app_power_simulation_levels(void)
+{
+    scripted_step_t actions[20];
+    prepare_power_simulation(actions, 20);
+    select_power_simulation(&actions[0], 3200);
+    select_power_simulation(&actions[10], 3000);
+    select_power_simulation(&actions[18], 2801);
+    select_power_simulation(&actions[19], 0);
+
+    run_app_timeline(actions, 20);
+    assert(snapshots[0].power_simulation_mv == 0);
+    assert(snapshots[1].power_simulation_mv == 3200);
+    assert(snapshots[10].power.level == DRINK_POWER_LOW && snapshots[10].power.terminal_mv == 3200);
+    assert(drink_power_economy(snapshots[10].power));
+    assert(snapshots[11].power_simulation_mv == 3000);
+    assert(snapshots[18].power.level == DRINK_POWER_CRITICAL && snapshots[18].power.terminal_mv == 3000);
+    assert(drink_power_economy(snapshots[18].power));
+    assert(snapshots[19].power_simulation_mv == 3000 && snapshots[19].power.level == DRINK_POWER_CRITICAL);
+    assert(snapshots[20].power_simulation_mv == 0 && snapshots[20].power.level == DRINK_POWER_NORMAL);
+    assert(snapshots[20].power.quality == DRINK_POWER_VALID && snapshots[20].power.terminal_mv == 4100);
+    assert(snapshots[20].power.source == DRINK_POWER_SOURCE_EXTERNAL);
+    assert(flash.timer_writes == 0 && flash.writes == 0 && flash.intake_writes == 0);
+    assert(power_fixture.release_count == 0 && power_fixture.restore_count == 0);
+}
+
+/** @brief Exercise simulated cutoff gates, one successful checkpoint per episode, and reboot defaults. */
+static void app_power_simulation_cutoff(void)
+{
+    scripted_step_t actions[26];
+    prepare_power_simulation(actions, 26);
+    select_power_simulation(&actions[0], 2800);
+    actions[1].timeout = false;
+    actions[1].event = (diag_event_t){ .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 2 };
+    actions[10].timeout = false;
+    actions[10].event = (diag_event_t){ .kind = DIAG_EVENT_CLOCK_CANCEL, .sequence = 11, .clock_request = 2 };
+    actions[10].write_error = ESP_FAIL;
+    select_power_simulation(&actions[13], 0);
+    select_power_simulation(&actions[14], 2800);
+    select_power_simulation(&actions[25], 4000);
+
+    run_app_timeline(actions, 26);
+    assert(snapshots[10].power_simulation_mv == 2800 && drink_power_cutoff(snapshots[10].power));
+    assert(drink_clock_active(&snapshots[10].clock_sync) && timer_writes_by_snapshot[10] == 0);
+    assert(!drink_clock_active(&snapshots[11].clock_sync) && timer_writes_by_snapshot[11] == 1);
+    assert(timer_writes_by_snapshot[13] == 1);
+    assert(snapshots[14].power_simulation_mv == 0 && snapshots[14].power.terminal_mv == 4100);
+    assert(snapshots[25].power.terminal_mv == 2800 && drink_power_cutoff(snapshots[25].power));
+    assert(snapshots[25].shutdown_result == DIAG_SHUTDOWN_NONE);
+    assert(flash.timer_writes == 2 && flash.has_timer && power_fixture.simulated_cutoff_logs == 1);
+    assert(power_fixture.release_count == 0 && power_fixture.restore_count == 0);
+
+    drink_timer_store_t store;
+    drink_fsm_checkpoint_t checkpoint;
+    assert(drink_timer_load(&store, snapshots[26].settings.interval_minutes, &checkpoint));
+    assert(snapshots[26].power_simulation_mv == 4000);
+    const scripted_step_t reboot[] = {{ .seconds = 1, .timeout = true }};
+    run_app_timeline(reboot, 1);
+    assert(snapshots[0].power_simulation_mv == 0);
+    assert(snapshots[0].drink.next_reminder_ms == checkpoint.remaining_ms);
+}
+
+/** @brief Request one announcement per reminder segment, including after a snooze. */
+static void app_voice_reminder(void)
+{
+    static const scripted_step_t actions[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_SHORT_MODE, .sequence = 1, .short_mode = true } },
+        { .seconds = 11, .timeout = true },
+        { .seconds = 12, .timeout = true },
+        { .seconds = 311, .timeout = true },
+        { .seconds = 312, .event = { .kind = DIAG_EVENT_SNOOZE, .sequence = 2, .round = 1, .short_mode = true } },
+        { .seconds = 327, .timeout = true },
+        { .seconds = 328, .event = { .kind = DIAG_EVENT_CONFIRM, .sequence = 3, .round = 1, .short_mode = true } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    voice_requests = 0;
+    run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+    assert(snapshots[2].drink.phase == DRINK_FSM_REMINDING && snapshots[4].drink.bright);
+    assert(snapshots[6].drink.phase == DRINK_FSM_REMINDING);
+    assert(snapshots[7].drink.confirmed_count == 1 && flash.timer_writes == 0);
+    assert(voice_requests == 2 && last_voice_volume == DRINK_VOLUME_MEDIUM);
+
+    for (drink_volume_t level = DRINK_VOLUME_LOW; level < DRINK_VOLUME_COUNT; ++level) {
+        const scripted_step_t change[] = {
+            { .seconds = 1, .event = { .kind = DIAG_EVENT_SAVE_SETTINGS, .sequence = 1,
+                                      .settings = {60, DRINK_STYLE_GENTLE, level} } },
+        };
+        run_app_timeline(change, 1);
+        assert(snapshots[1].save_result == DRINK_SETTINGS_SAVED);
+        assert(snapshots[1].settings.volume == level);
+        assert(snapshots[1].drink.next_reminder_ms == snapshots[0].drink.next_reminder_ms);
+        assert(flash.timer_writes == 0);
+
+        voice_requests = 0;
+        run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+        assert(snapshots[0].settings_load_result == DRINK_SETTINGS_LOADED);
+        assert(snapshots[0].settings.volume == level);
+        assert(snapshots[2].drink.phase == DRINK_FSM_REMINDING);
+        if (level == DRINK_VOLUME_MUTED) {
+            assert(voice_requests == 0);
+        } else {
+            assert(voice_requests == 2 && last_voice_volume == level);
+        }
+    }
 }
 
 /** @brief Run the host persistence and App integration suites.
@@ -1571,9 +1845,14 @@ int main(void)
     app_rejects_unwritten_confirmation();
     intake_events();
     app_combined_intake_and_recovery();
+    app_confirmation_commit_after_midnight();
+    app_snooze_resume_without_rtc();
     app_history_pages_and_corrections();
     app_power_and_shutdown();
     app_low_voltage_cutoff();
+    app_power_simulation_levels();
+    app_power_simulation_cutoff();
+    app_voice_reminder();
     puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }
