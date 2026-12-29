@@ -37,6 +37,8 @@ typedef enum {
     DIAG_EVENT_HISTORY_CORRECT,
     DIAG_EVENT_SHUTDOWN,
     DIAG_EVENT_POWER_SIMULATION,
+    DIAG_EVENT_LAN_HISTORY,
+    DIAG_EVENT_LAN_CLOCK,
 } diag_event_kind_t;
 
 typedef struct {
@@ -60,6 +62,7 @@ typedef struct {
         drink_intake_settings_t intake;
         diag_history_request_t history;
         uint16_t power_simulation_mv; /* 0 for ADC, or 4000, 3200, 3000 or 2800 mV. */
+        drink_datetime_t lan_clock;
     };
 } diag_event_t;
 
@@ -147,6 +150,7 @@ typedef struct {
     drink_settings_save_result_t save_result;
     drink_clock_reading_t clock;
     drink_clock_sync_t clock_sync;
+    bool clock_from_lan;
     uint32_t clock_sequence;
     drink_intake_settings_t intake;
     drink_intake_load_result_t intake_load_result;

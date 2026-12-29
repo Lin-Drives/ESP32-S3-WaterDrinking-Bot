@@ -7,7 +7,7 @@ lvgl="$project/components/lvgl__lvgl"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/drink-ui-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/freertos"
-for header in freertos/FreeRTOS.h freertos/queue.h esp_heap_caps.h LVGL_Driver.h; do
+for header in freertos/FreeRTOS.h freertos/queue.h esp_err.h esp_heap_caps.h LVGL_Driver.h; do
     printf '#include "host_ui.h"\n' > "$tmp/$header"
 done
 
@@ -19,6 +19,9 @@ width=${DRINK_TEST_PANEL_WIDTH:-240}
 height=${DRINK_TEST_PANEL_HEIGHT:-320}
 if [ "$sprites" = 1 ]; then
     set -- "$@" "$project/main/ui/gudu_assets.c"
+fi
+if [ "${GUDU_WIFI_LAN:-0}" = 1 ]; then
+    set -- -DCONFIG_GUDU_WIFI_LAN=1 "$@"
 fi
 ${CC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined -DLV_CONF_SKIP -DLV_COLOR_DEPTH=16 -DLV_MEM_SIZE=53248 -DCONFIG_GUDU_SPRITES="$sprites" \
   -DDRINK_TEST_PANEL_WIDTH="$width" -DDRINK_TEST_PANEL_HEIGHT="$height" \

@@ -16,6 +16,11 @@
 #include "drink_ui_flow.h"
 #include "gudu.h"
 
+#ifdef CONFIG_GUDU_WIFI_LAN
+#include "drink_lan_app.h"
+#include "drink_wifi.h"
+#endif
+
 LV_FONT_DECLARE(drink_font_zh);
 LV_FONT_DECLARE(drink_font_clock);
 
@@ -61,6 +66,10 @@ typedef enum {
     UI_SHOW_CLOCK,
     UI_CLOCK_ACTION,
     UI_CLOCK_BACK,
+#ifdef CONFIG_GUDU_WIFI_LAN
+    UI_OPEN_WIFI,
+    UI_WIFI_ACTION,
+#endif
     UI_OPEN_INTAKE,
     UI_INTAKE_BACK,
     UI_INTAKE_SAVE,
@@ -184,6 +193,9 @@ static lv_obj_t *clock_back;
 static uint32_t clock_pending;
 static uint32_t clock_request;
 static bool clock_confirm_pending;
+#ifdef CONFIG_GUDU_WIFI_LAN
+static lv_obj_t *wifi_action;
+#endif
 static char short_snooze_text[32];
 static unsigned diagnostic_brightness = 70;
 static int64_t touch_input_us;
@@ -226,7 +238,7 @@ static void report_memory(bool periodic);
 
 /**
  * @brief Prepare one settings subpage, freeing its hidden siblings' LVGL objects.
- * @param[in] page Clock, intake, or diagnostics page selected from settings.
+ * @param[in] page Settings subpage to display.
  */
 static void prepare_settings_subpage(drink_ui_page_t page);
 
@@ -259,6 +271,7 @@ static const char *const page_name[DRINK_UI_PAGE_COUNT] = {
     [DRINK_UI_SNOOZED] = "Snoozed",
     [DRINK_UI_HISTORY] = "History",
     [DRINK_UI_HISTORY_EDIT] = "Correct amount",
+    [DRINK_UI_WIFI] = "Wi-Fi",
 };
 
 static const char *const reminder_text[DRINK_STYLE_COUNT][4] = {
@@ -554,10 +567,15 @@ static void send_operation(diag_event_kind_t kind, int64_t now_us)
  */
 static bool send_clock(diag_event_kind_t kind, int64_t now_us)
 {
+    uint32_t request = clock_request;
+#ifdef CONFIG_GUDU_WIFI_LAN
+    if (kind != DIAG_EVENT_CLOCK_OPEN && latest.clock_from_lan)
+        request = latest.clock_sync.request;
+#endif
     diag_event_t message = {
         .kind = kind,
         .sequence = ++sequence,
-        .clock_request = clock_request,
+        .clock_request = request,
         .short_mode = latest.short_mode,
         .sent_us = now_us,
     };
@@ -580,9 +598,24 @@ static bool send_clock(diag_event_kind_t kind, int64_t now_us)
  */
 static bool requires_stationary_touch(uintptr_t control)
 {
+#ifdef CONFIG_GUDU_WIFI_LAN
+    if (control == UI_OPEN_WIFI || control == UI_WIFI_ACTION) return true;
+#endif
     return control == UI_CONFIRM || control == UI_BACK_CONTROLS || control == UI_SAVE ||
            (control >= UI_OPEN_HISTORY && control < UI_MINUTES);
 }
+
+#ifdef CONFIG_GUDU_WIFI_LAN
+/**
+ * @brief Check whether the temporary access point is accepting or testing settings.
+ * @param[in] state Wi-Fi worker state.
+ * @return True if the setup flow may be cancelled.
+ */
+static bool wifi_setup_active(drink_wifi_state_t state)
+{
+    return state == DRINK_WIFI_SETUP || state == DRINK_WIFI_TESTING;
+}
+#endif
 
 /**
  * @brief Check that the pointer started on the control and stayed within tap limits.
@@ -654,6 +687,19 @@ static void click_control(lv_event_t *event)
         expect_touch_page(DRINK_UI_SETTINGS);
         drink_ui_open(&flow, DRINK_UI_SETTINGS, now_ms);
         return;
+#ifdef CONFIG_GUDU_WIFI_LAN
+    case UI_OPEN_WIFI:
+        expect_touch_page(DRINK_UI_WIFI);
+        drink_ui_open(&flow, DRINK_UI_WIFI, now_ms);
+        return;
+    case UI_WIFI_ACTION: {
+        drink_wifi_status_t status;
+        drink_wifi_status(&status);
+        bool accepted = wifi_setup_active(status.state) ? drink_wifi_cancel_setup() : drink_wifi_request_setup();
+        set_static_text(screens[DRINK_UI_WIFI].status, accepted ? "" : "请重试");
+        return;
+    }
+#endif
     case UI_OPEN_INTAKE:
         if (latest.short_mode) {
             set_static_text(screens[DRINK_UI_SETTINGS].status, intake_save_text[DRINK_INTAKE_TEST_MODE]);
@@ -1155,7 +1201,12 @@ static void create_settings(void)
     static const char *const minutes[] = {"30", "45", "60", "75", "90", "120"};
     for (unsigned i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i)
         button(root, minutes[i], 10 + i * 37, 93, 35, 29, UI_MINUTES + presets[i], false);
+#ifdef CONFIG_GUDU_WIFI_LAN
+    volume_label = lv_obj_get_child(button(root, "", 10, 124, 124, 29, UI_VOLUME_NEXT, false), 0);
+    button(root, "Wi-Fi", 140, 124, 90, 29, UI_OPEN_WIFI, false);
+#else
     volume_label = lv_obj_get_child(button(root, "", 55, 124, 130, 29, UI_VOLUME_NEXT, false), 0);
+#endif
     label(root, "提醒风格", 0, 155, 240, NULL);
     style_button[DRINK_STYLE_GENTLE] = button(root, "温柔", 10, 177, 70, 34, UI_STYLE_GENTLE, false);
     style_button[DRINK_STYLE_PLAYFUL] = button(root, "俏皮", 85, 177, 70, 34, UI_STYLE_PLAYFUL, false);
@@ -1201,13 +1252,17 @@ static void create_intake(void)
 }
 
 /**
- * @brief Create the local approval screen for BLE clock setting.
+ * @brief Create the local approval screen for clock setting.
  */
 static void create_clock(void)
 {
     screen_t *view = &screens[DRINK_UI_CLOCK];
     lv_obj_t *root = make_screen(DRINK_UI_CLOCK);
+#ifdef CONFIG_GUDU_WIFI_LAN
+    label(root, "校时", 0, 19, 240, NULL);
+#else
     label(root, "蓝牙校时", 0, 19, 240, NULL);
+#endif
     label(root, "当前时间", 0, 65, 240, NULL);
     view->calendar = label(root, "待校时", 0, 90, 240, NULL);
     label(root, "接收时间", 0, 131, 240, NULL);
@@ -1217,6 +1272,21 @@ static void create_clock(void)
     clock_back = button(root, "返回", 10, 270, 105, 44, UI_CLOCK_BACK, false);
     clock_action = button(root, "开启蓝牙", 125, 270, 105, 44, UI_CLOCK_ACTION, true);
 }
+
+#ifdef CONFIG_GUDU_WIFI_LAN
+/** @brief Build the on-demand Wi-Fi status and setup screen. */
+static void create_wifi(void)
+{
+    screen_t *view = &screens[DRINK_UI_WIFI];
+    lv_obj_t *root = make_screen(DRINK_UI_WIFI);
+    label(root, "Wi-Fi 设置", 0, 19, 240, NULL);
+    view->message = label(root, "", 8, 62, 224, NULL);
+    lv_obj_set_style_text_line_space(view->message, 4, 0);
+    view->status = label(root, "", 8, 232, 224, NULL);
+    button(root, "返回", 10, 270, 88, 44, UI_BACK_SETTINGS, false);
+    wifi_action = button(root, "Setup Wi-Fi", 104, 270, 126, 44, UI_WIFI_ACTION, true);
+}
+#endif
 
 /**
  * @brief Create reminder, confirmation, and snooze pages.
@@ -1378,7 +1448,9 @@ static void create_diagnostics(void)
  */
 static void prepare_settings_subpage(drink_ui_page_t page)
 {
-    static const drink_ui_page_t subpages[] = {DRINK_UI_CLOCK, DRINK_UI_DIAGNOSTIC, DRINK_UI_INTAKE};
+    static const drink_ui_page_t subpages[] = {
+        DRINK_UI_CLOCK, DRINK_UI_DIAGNOSTIC, DRINK_UI_INTAKE, DRINK_UI_WIFI,
+    };
     if (screens[page].root) return;
     for (unsigned i = 0; i < sizeof(subpages) / sizeof(subpages[0]); ++i) {
         screen_t *sibling = &screens[subpages[i]];
@@ -1397,6 +1469,11 @@ static void prepare_settings_subpage(drink_ui_page_t page)
     case DRINK_UI_INTAKE:
         create_intake();
         break;
+#ifdef CONFIG_GUDU_WIFI_LAN
+    case DRINK_UI_WIFI:
+        create_wifi();
+        break;
+#endif
     default:
         break;
     }
@@ -1636,13 +1713,13 @@ static void show_page(lv_indev_t *pointer)
         } else {
             create_history_editor();
         }
-    } else if (flow.page == DRINK_UI_DIAGNOSTIC) {
-        prepare_settings_subpage(DRINK_UI_DIAGNOSTIC);
+    } else if (flow.page == DRINK_UI_DIAGNOSTIC || flow.page == DRINK_UI_WIFI) {
+        prepare_settings_subpage(flow.page);
     }
     visible = flow.page;
     lv_scr_load(screens[visible].root);
-    if (previous == DRINK_UI_DIAGNOSTIC && !stress_switch) {
-        /* Return the diagnostic widgets to the pool before drawing another page. */
+    if ((previous == DRINK_UI_DIAGNOSTIC && !stress_switch) || previous == DRINK_UI_WIFI) {
+        /* Return temporary widgets to the pool before drawing another page. */
         lv_obj_del(screens[previous].root);
         screens[previous] = (screen_t){0};
     }
@@ -1714,12 +1791,19 @@ static void update_clock_page(int64_t now_ms)
     else set_static_text(candidate, "--");
     if (active) {
         const char *format = has_candidate ? "请核对并确认 · %u 秒" : "等待 Mac · %u 秒";
+#ifdef CONFIG_GUDU_WIFI_LAN
+        if (has_candidate && latest.clock_from_lan) format = "Wi-Fi · 请确认 · %u 秒";
+#endif
         unsigned seconds = (unsigned)((sync->deadline_ms - now_ms + 999) / 1000);
         char text[64];
         snprintf(text, sizeof(text), format, seconds);
         if (strcmp(lv_label_get_text(clock_hint), text) != 0) lv_label_set_text(clock_hint, text);
     } else {
-        set_static_text(clock_hint, drink_clock_active(sync) ? hints[DRINK_CLOCK_EXPIRED] : hints[sync->phase]);
+        const char *hint = drink_clock_active(sync) ? hints[DRINK_CLOCK_EXPIRED] : hints[sync->phase];
+#ifdef CONFIG_GUDU_WIFI_LAN
+        if (sync->phase == DRINK_CLOCK_IDLE && drink_wifi_ipv4()) hint = "Wi-Fi / Mac 发送时间";
+#endif
+        set_static_text(clock_hint, hint);
     }
     if (clock_pending != 0 || (active && !has_candidate)) lv_obj_add_state(clock_action, LV_STATE_DISABLED);
     else lv_obj_clear_state(clock_action, LV_STATE_DISABLED);
@@ -1728,6 +1812,52 @@ static void update_clock_page(int64_t now_ms)
     set_static_text(lv_obj_get_child(clock_back, 0), active ? "取消" : "返回");
     set_static_text(lv_obj_get_child(clock_action, 0), has_candidate ? "确认校时" : "开启蓝牙");
 }
+
+#ifdef CONFIG_GUDU_WIFI_LAN
+/** @brief Show current station details or temporary setup details on the Wi-Fi screen. */
+static void update_wifi_page(void)
+{
+    drink_wifi_status_t status;
+    drink_wifi_status(&status);
+    screen_t *view = &screens[DRINK_UI_WIFI];
+    char text[128];
+    const char *message;
+    switch (status.state) {
+    case DRINK_WIFI_ONLINE: {
+        const char *code = drink_lan_access_code();
+        snprintf(text, sizeof(text),
+                 "Open on the same Wi-Fi\nhttp://%u.%u.%u.%u/\n\nAccess code\n%s%s",
+                 (unsigned)(status.ipv4 >> 24), (unsigned)((status.ipv4 >> 16) & 255),
+                 (unsigned)((status.ipv4 >> 8) & 255), (unsigned)(status.ipv4 & 255),
+                 code && code[0] ? code : "--", status.setup_failed ? "\nSetup not saved" : "");
+        message = text;
+        break;
+    }
+    case DRINK_WIFI_SETUP:
+        snprintf(text, sizeof(text), "Join this Wi-Fi\n%s\nKey: %s\n\nOpen in browser\nhttp://192.168.4.1:8080/",
+                 status.setup_ssid, status.setup_password);
+        message = text;
+        break;
+    case DRINK_WIFI_TESTING:
+        message = "Checking Wi-Fi...";
+        break;
+    case DRINK_WIFI_CONNECTING:
+        message = "Connecting...";
+        break;
+    case DRINK_WIFI_BACKOFF:
+        message = "Wi-Fi disconnected\nRetrying...";
+        break;
+    case DRINK_WIFI_NEEDS_SETUP:
+        message = status.setup_failed ? "Setup not saved\nPlease try again" : "Wi-Fi is not set up";
+        break;
+    default:
+        message = "Wi-Fi unavailable";
+        break;
+    }
+    set_changed_text(view->message, message);
+    set_static_text(lv_obj_get_child(wifi_action, 0), wifi_setup_active(status.state) ? "取消" : "Setup Wi-Fi");
+}
+#endif
 
 /**
  * @brief Reflect whether a history control is currently usable.
@@ -2085,6 +2215,11 @@ static void update_text(int64_t now_ms)
     case DRINK_UI_CLOCK:
         update_clock_page(now_ms);
         break;
+#ifdef CONFIG_GUDU_WIFI_LAN
+    case DRINK_UI_WIFI:
+        update_wifi_page();
+        break;
+#endif
     case DRINK_UI_HISTORY:
         update_history_page(now_ms);
         break;

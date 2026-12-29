@@ -62,4 +62,11 @@ menu "Water reminder"
             Read the left I2S slot on GPIO18 (BCLK), GPIO15 (WS) and
             GPIO44 (data). Reports aggregate levels on the serial console.
             Use USB Serial/JTAG and leave an external UART adapter unplugged.
+
+    config GUDU_WIFI_LAN
+        bool "Enable local Wi-Fi provisioning and phone access"
+        default n
+        help
+            Add an on-device setup page and a password-protected local web interface.
+            A phone on the same network can read history and propose a clock update.
 endmenu

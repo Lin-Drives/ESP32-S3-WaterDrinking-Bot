@@ -110,6 +110,7 @@ void drink_ui_tick(drink_ui_flow_t *flow, const drink_fsm_snapshot_t *drink, int
     case DRINK_UI_INTAKE:
     case DRINK_UI_HISTORY:
     case DRINK_UI_HISTORY_EDIT:
+    case DRINK_UI_WIFI:
         if (!saving && idle >= 60000) drink_ui_open(flow, DRINK_UI_HOME, now_ms);
         break;
     case DRINK_UI_CLOCK:

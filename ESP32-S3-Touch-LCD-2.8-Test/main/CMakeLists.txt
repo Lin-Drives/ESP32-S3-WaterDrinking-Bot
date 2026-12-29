@@ -39,7 +39,15 @@ idf_component_register(
         "Touch_Driver/esp_lcd_touch"
         "LVGL_Driver"
     PRIV_REQUIRES bt driver esp_adc esp_driver_i2s nvs_flash
+        esp_wifi esp_netif esp_event esp_http_server esp_hw_support json
 )
+
+if(CONFIG_GUDU_WIFI_LAN)
+    target_sources(${COMPONENT_LIB} PRIVATE
+        "app/drink_wifi.c" "app/drink_lan_app.c" "app/drink_lan_http.c")
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/web/lan_phone.html" TEXT)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/web/lan_phone.js" TEXT)
+endif()
 
 if(CONFIG_GUDU_SPRITES)
     target_sources(${COMPONENT_LIB} PRIVATE "ui/gudu_assets.c")

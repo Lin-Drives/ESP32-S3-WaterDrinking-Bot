@@ -10,6 +10,7 @@
 #include "diag_comm.h"
 #include "drink_clock_ble.h"
 #include "drink_confirmation.h"
+#include "drink_lan_app.h"
 #include "drink_power_board.h"
 #include "drink_rtc.h"
 #include "drink_timer_store.h"
@@ -171,9 +172,33 @@ static int64_t clock_us;
 
 static diag_snapshot_t snapshots[SNAPSHOT_LIMIT];
 static unsigned voice_requests;
+static struct {
+    uint32_t sequence;
+    esp_err_t result;
+    diag_history_page_t history;
+} lan_replies[8];
+static size_t lan_reply_count;
 static drink_volume_t last_voice_volume;
 static unsigned timer_writes_by_snapshot[SNAPSHOT_LIMIT];
 static jmp_buf stop_task;
+
+/** @brief Keep radio startup out of the host fixture. */
+void drink_lan_app_start(void) {}
+
+/**
+ * @brief Capture App replies from the optional LAN task.
+ * @param[in] sequence Request identifier.
+ * @param[in] result Completed App status.
+ * @param[in] history History page if the request read records.
+ */
+void drink_lan_app_reply(uint32_t sequence, esp_err_t result, const diag_history_page_t *history)
+{
+    assert(lan_reply_count < sizeof(lan_replies) / sizeof(lan_replies[0]));
+    lan_replies[lan_reply_count].sequence = sequence;
+    lan_replies[lan_reply_count].result = result;
+    if (history) lan_replies[lan_reply_count].history = *history;
+    ++lan_reply_count;
+}
 
 static struct {
     drink_power_sample_t sample;
@@ -1824,6 +1849,43 @@ static void app_voice_reminder(void)
     }
 }
 
+/** @brief Verify phone approval, timeout, BLE arbitration and independent read-only replies. */
+static void app_lan_requests(void)
+{
+    const drink_datetime_t phone = { {2026, 12, 27}, 9, 15, 30 };
+    const uint32_t approval = UINT32_C(0x80000004);
+    const scripted_step_t actions[] = {
+        { .seconds = 1, .event = { .kind = DIAG_EVENT_HISTORY_READ, .sequence = 1 } },
+        { .seconds = 2, .event = { .kind = DIAG_EVENT_LAN_HISTORY, .sequence = 1 } },
+        { .seconds = 3, .event = { .kind = DIAG_EVENT_CLOCK_OPEN, .sequence = 2 } },
+        { .seconds = 4, .event = { .kind = DIAG_EVENT_LAN_CLOCK, .sequence = 2, .lan_clock = phone } },
+        { .seconds = 5, .event = { .kind = DIAG_EVENT_CLOCK_CANCEL, .sequence = 3, .clock_request = 2 } },
+        { .seconds = 6, .queued_ms = 1100, .event = { .kind = DIAG_EVENT_LAN_CLOCK, .sequence = 3, .lan_clock = phone } },
+        { .seconds = 7, .event = { .kind = DIAG_EVENT_LAN_CLOCK, .sequence = 4, .lan_clock = phone } },
+        { .seconds = 8, .event = { .kind = DIAG_EVENT_CLOCK_CONFIRM, .sequence = 5, .clock_request = 4 } },
+        { .seconds = 9, .event = { .kind = DIAG_EVENT_CLOCK_CONFIRM, .sequence = 6, .clock_request = approval } },
+        { .seconds = 10, .event = { .kind = DIAG_EVENT_LAN_HISTORY, .sequence = 5, .history.day_step = 1 } },
+    };
+    memset(&flash, 0, sizeof(flash));
+    memset(&clock_fixture, 0, sizeof(clock_fixture));
+    memset(&power_fixture, 0, sizeof(power_fixture));
+    lan_reply_count = 0;
+    run_app_timeline(actions, sizeof(actions) / sizeof(actions[0]));
+    assert(lan_reply_count == 5);
+    assert(lan_replies[0].result == ESP_OK && lan_replies[0].history.status == DIAG_HISTORY_UNDATED);
+    assert(lan_replies[1].result == ESP_ERR_INVALID_STATE);
+    assert(lan_replies[2].result == ESP_ERR_TIMEOUT);
+    assert(lan_replies[3].result == ESP_OK && lan_replies[3].sequence == 4);
+    assert(snapshots[7].clock_from_lan && snapshots[7].clock_sync.request == approval);
+    assert(snapshots[8].clock_sync.phase == DRINK_CLOCK_CANDIDATE);
+    assert(snapshots[9].clock_sync.phase == DRINK_CLOCK_SAVED && clock_fixture.writes == 1);
+    assert(snapshots[9].clock.local.second == 32 && snapshots[9].drink.next_reminder_ms == snapshots[0].drink.next_reminder_ms);
+    assert(lan_replies[4].result == ESP_OK && lan_replies[4].history.status == DIAG_HISTORY_READY);
+    assert(lan_replies[4].history.date.day == 26 && lan_replies[4].history.day_index == 1);
+    assert(snapshots[10].history.sequence == 1 && snapshots[10].history.status == DIAG_HISTORY_UNDATED);
+    assert(flash.timer_writes == 0 && snapshots[10].drink.confirmed_count == 0);
+}
+
 /** @brief Run the host persistence and App integration suites.
  * @return Zero after all assertions pass.
  */
@@ -1853,6 +1915,7 @@ int main(void)
     app_power_simulation_levels();
     app_power_simulation_cutoff();
     app_voice_reminder();
+    app_lan_requests();
     puts("drink_settings: storage, intake, confirmation faults and App snapshots passed");
     return 0;
 }

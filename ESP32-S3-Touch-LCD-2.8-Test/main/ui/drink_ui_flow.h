@@ -24,6 +24,7 @@ typedef enum {
     DRINK_UI_SNOOZED,
     DRINK_UI_HISTORY,
     DRINK_UI_HISTORY_EDIT,
+    DRINK_UI_WIFI,
     DRINK_UI_PAGE_COUNT,
 } drink_ui_page_t;
 

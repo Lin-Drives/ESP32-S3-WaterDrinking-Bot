@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>咕嘟 · 局域网控制</title>
+<style>
+  :root {
+    color-scheme: light;
+    font-family: system-ui, "PingFang SC", sans-serif;
+    color: #163a36;
+    background: #eef5f1;
+    line-height: 1.5;
+    --border: #cdded6;
+    --muted: #4e665e;
+    --primary: #075b50;
+  }
+  * { box-sizing: border-box }
+  body { margin: 0 auto; max-width: 38rem; padding: 1.25rem 1rem 2.5rem }
+  header { margin: 0 0 1.25rem; padding: .5rem .25rem }
+  h1 { margin: 0; font-size: 1.85rem; letter-spacing: -.04em }
+  h2 { margin: 0 0 .65rem; font-size: 1.12rem }
+  p { margin: .4rem 0 }
+  .address, .help, .status { color: var(--muted); font-size: .9rem }
+  .status { min-height: 1.4em; margin-top: .65rem }
+  .address, .metric, time { font-variant-numeric: tabular-nums }
+  section {
+    margin-top: .8rem; padding: 1rem; background: #fff; border: 1px solid var(--border);
+    border-radius: 1rem;
+  }
+  label { display: block; font-weight: 600; margin-bottom: .3rem }
+  input, select, button {
+    font: inherit; padding: .5rem .7rem; min-height: 2.8rem; border-radius: .65rem;
+    border: 1px solid var(--border); background: #fff; color: inherit;
+  }
+  input, select { min-width: 0; flex: 1 }
+  button { cursor: pointer; font-weight: 600 }
+  button.primary { background: var(--primary); color: #fff; border-color: var(--primary) }
+  button:disabled { cursor: default; opacity: .45 }
+  :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px }
+  .row { display: flex; align-items: center; gap: .45rem }
+  .pager { justify-content: space-between; margin-top: .65rem }
+  .pager small { text-align: center }
+  .summary { display: grid; grid-template-columns: repeat(2, 1fr); gap: .5rem; margin: .75rem 0 }
+  .summary > div { border-radius: .65rem; background: #eef5f1; padding: .55rem .75rem }
+  .summary dt { font-size: .85rem; color: var(--muted) }
+  .metric { margin: 0; font-weight: 650; font-size: 1.26rem }
+  .records { margin: .5rem 0; padding: 0; list-style: none }
+  .records li { display: flex; justify-content: space-between; padding: .55rem .1rem; border-top: 1px solid var(--border) }
+  details > summary { cursor: pointer; font-weight: 600 }
+  details > form { margin-top: .6rem }
+  [hidden] { display: none !important }
+</style>
+<script src="/phone.js" defer></script>
+</head>
+<body>
+<header>
+  <h1 id="device">咕嘟</h1>
+  <p class="address" id="device-address"></p>
+</header>
+<main>
+  <section aria-labelledby="unlock-title">
+    <h2 id="unlock-title">访问设备</h2>
+    <form id="unlock">
+      <label for="access-code">设备访问码</label>
+      <div class="row">
+        <input id="access-code" type="password" spellcheck="false" autocomplete="off" autocapitalize="characters" maxlength="63" required>
+        <button type="submit" class="primary">连接</button>
+      </div>
+    </form>
+    <p id="access-status" class="status" role="status">输入咕嘟屏幕上的访问码。</p>
+  </section>
+
+  <section aria-labelledby="clock-title">
+    <h2 id="clock-title">手机校时</h2>
+    <p class="help">将手机当前的本地时间发给这台咕嘟，再在设备屏幕确认。</p>
+    <button id="send-time" class="primary" type="button" disabled>发送手机时间</button>
+    <p id="clock-status" class="status" role="status"></p>
+  </section>
+
+  <section aria-labelledby="history-title">
+    <h2 id="history-title">七日饮水记录</h2>
+    <div class="row pager">
+      <button id="older" type="button" disabled>前一天</button>
+      <time id="history-date">—</time>
+      <button id="newer" type="button" disabled>后一天</button>
+    </div>
+    <dl id="history-summary" class="summary" hidden>
+      <div><dt>喝水次数</dt><dd id="drink-count" class="metric">—</dd></div>
+      <div><dt>已记录水量</dt><dd id="water-total" class="metric">—</dd></div>
+    </dl>
+    <ul id="history-rows" class="records" aria-label="本日明细"></ul>
+    <div id="history-pager" class="row pager" hidden>
+      <button id="previous" type="button">上一页</button>
+      <small id="page-number"></small>
+      <button id="next" type="button">下一页</button>
+    </div>
+    <p id="history-status" class="status" role="status">连接后显示当前设备的记录。</p>
+    <button id="reload-history" type="button" disabled>刷新记录</button>
+  </section>
+
+  <section aria-labelledby="nodes-title">
+    <h2 id="nodes-title">切换设备</h2>
+    <div id="known-node-control" class="row" hidden>
+      <select id="known-node" aria-label="已添加的设备"></select>
+      <button type="button" id="open-node">打开</button>
+    </div>
+    <details>
+      <summary>添加另一台咕嘟</summary>
+      <form id="add-node">
+        <label for="node-address">设备屏幕上的 IPv4 地址</label>
+        <div class="row">
+          <input id="node-address" type="text" inputmode="decimal" autocomplete="off"
+                 spellcheck="false" placeholder="192.168.1.24" maxlength="15" required>
+          <button type="submit">添加并打开</button>
+        </div>
+      </form>
+    </details>
+    <p id="node-status" class="status" role="status"></p>
+  </section>
+</main>
+<noscript>需要启用 JavaScript 才能操作咕嘟。</noscript>
+</body>
+</html>

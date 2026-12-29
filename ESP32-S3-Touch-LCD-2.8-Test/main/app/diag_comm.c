@@ -14,6 +14,10 @@
 #include "drink_timer_store.h"
 #include "drink_voice.h"
 
+#ifdef CONFIG_GUDU_WIFI_LAN
+#include "drink_lan_app.h"
+#endif
+
 #define DIAG_SHORT_INTERVAL_MS INT64_C(10000)
 #define TIMER_CHECKPOINT_US INT64_C(60000000)
 #define FIRST_CONFIRM_WRITE_US INT64_C(80000)
@@ -343,15 +347,15 @@ static diag_history_edit_t correct_history(record_app_t *records, drink_timer_st
 
 /**
  * @brief Project one bounded page of committed history and handle an optional correction.
- * @param[in,out] snapshot App snapshot holding the calendar and retained response.
+ * @param[in,out] snapshot App snapshot holding the calendar and active settings.
  * @param[in,out] records App-owned history and confirmation state.
  * @param[in,out] timer Timer store for storage recovery.
  * @param[in] event UI request, identified by its sequence.
+ * @param[in,out] page Response destination for the requesting interface.
  */
 static void process_history(diag_snapshot_t *snapshot, record_app_t *records,
-                            drink_timer_store_t *timer, const diag_event_t *event)
+                            drink_timer_store_t *timer, const diag_event_t *event, diag_history_page_t *page)
 {
-    diag_history_page_t *page = &snapshot->history;
     const diag_history_request_t *request = &event->history;
     bool editing = event->kind == DIAG_EVENT_HISTORY_CORRECT;
     if (editing && event->sequence == records->history_edit_sequence && page->sequence == event->sequence) return;
@@ -441,6 +445,7 @@ static void process_clock(diag_snapshot_t *snapshot, const diag_event_t *event, 
     switch (event->kind) {
     case DIAG_EVENT_CLOCK_OPEN:
         if (drink_clock_active(sync)) return;
+        snapshot->clock_from_lan = false;
         drink_clock_open(sync, event->sequence, now_ms);
         if (!drink_clock_ble_open(sync->deadline_ms)) {
             close_clock(sync, DRINK_CLOCK_RADIO_ERROR);
@@ -459,7 +464,7 @@ static void process_clock(diag_snapshot_t *snapshot, const diag_event_t *event, 
             if (sync->phase == DRINK_CLOCK_RTC_ERROR) close_clock(sync, DRINK_CLOCK_RTC_ERROR);
             return;
         }
-        drink_clock_ble_close();
+        if (!snapshot->clock_from_lan) drink_clock_ble_close();
         esp_err_t result = drink_rtc_write(local, &snapshot->clock.local);
         snapshot->clock.valid = result == ESP_OK;
         sync->phase = snapshot->clock.valid ? DRINK_CLOCK_SAVED : DRINK_CLOCK_RTC_ERROR;
@@ -470,6 +475,47 @@ static void process_clock(diag_snapshot_t *snapshot, const diag_event_t *event, 
         break;
     }
 }
+
+#ifdef CONFIG_GUDU_WIFI_LAN
+/**
+ * @brief Handle authenticated LAN requests without replacing the screen history response.
+ * @param[in,out] snapshot App state.
+ * @param[in,out] records App-owned history and record service state.
+ * @param[in,out] timer Timer store used by the common history path.
+ * @param[in] event LAN request from the worker.
+ * @param[in] now_us Current monotonic time.
+ */
+static void process_lan(diag_snapshot_t *snapshot, record_app_t *records, drink_timer_store_t *timer,
+                        const diag_event_t *event, int64_t now_us)
+{
+    if (event->sent_us < 0 || event->sent_us > now_us ||
+        now_us - event->sent_us >= DRINK_LAN_REQUEST_TIMEOUT_MS * INT64_C(1000)) {
+        drink_lan_app_reply(event->sequence, ESP_ERR_TIMEOUT, NULL);
+        return;
+    }
+    if (event->kind == DIAG_EVENT_LAN_HISTORY) {
+        diag_history_page_t page;
+        process_history(snapshot, records, timer, event, &page);
+        drink_lan_app_reply(event->sequence, ESP_OK, &page);
+        return;
+    }
+    if (snapshot->short_mode || snapshot->drink.phase == DRINK_FSM_REMINDING ||
+        drink_clock_active(&snapshot->clock_sync)) {
+        drink_lan_app_reply(event->sequence, ESP_ERR_INVALID_STATE, NULL);
+        return;
+    }
+    int64_t received_ms = event->sent_us / 1000;
+    drink_clock_sync_t proposed;
+    drink_clock_open(&proposed, event->sequence | UINT32_C(0x80000000), received_ms);
+    if (!drink_clock_propose(&proposed, event->lan_clock, received_ms)) {
+        drink_lan_app_reply(event->sequence, ESP_ERR_INVALID_ARG, NULL);
+        return;
+    }
+    snapshot->clock_sync = proposed;
+    snapshot->clock_from_lan = true;
+    drink_lan_app_reply(event->sequence, ESP_OK, NULL);
+}
+#endif
 
 /**
  * @brief Collect a BLE proposal or end a window at its monotonic deadline.
@@ -568,7 +614,7 @@ static void process_event(drink_fsm_t *fsm, drink_fsm_t *daily, drink_settings_s
     }
     case DIAG_EVENT_HISTORY_READ:
     case DIAG_EVENT_HISTORY_CORRECT:
-        process_history(snapshot, records, timer, event);
+        process_history(snapshot, records, timer, event, &snapshot->history);
         break;
     case DIAG_EVENT_POWER_SIMULATION:
         switch (event->power_simulation_mv) {
@@ -767,6 +813,9 @@ void diag_app_task(void *arg)
              snapshot.drink.phase, (long long)snapshot.drink.next_reminder_ms);
     snapshot.app_stack_free = uxTaskGetStackHighWaterMark(NULL);
     xQueueOverwrite(diag_latest, &snapshot);
+#ifdef CONFIG_GUDU_WIFI_LAN
+    if (store.load_result != DRINK_SETTINGS_DEFAULT_UNAVAILABLE) drink_lan_app_start();
+#endif
     for (;;) {
         int64_t now = esp_timer_get_time();
         int64_t deadline_ms;
@@ -792,7 +841,8 @@ void diag_app_task(void *arg)
         bool clock_event = received && event.kind >= DIAG_EVENT_CLOCK_OPEN &&
                            event.kind <= DIAG_EVENT_CLOCK_CONFIRM;
         bool shutdown_event = received && event.kind == DIAG_EVENT_SHUTDOWN;
-        bool app_event = received && !clock_event && !shutdown_event;
+        bool lan_event = received && (event.kind == DIAG_EVENT_LAN_CLOCK || event.kind == DIAG_EVENT_LAN_HISTORY);
+        bool app_event = received && !clock_event && !shutdown_event && !lan_event;
         uint16_t previous_simulation_mv = snapshot.power_simulation_mv;
         if (app_event) process_event(&fsm, &daily, &store, &records, &timer_store, &intake, &snapshot, &event);
         if (snapshot.power_simulation_mv != previous_simulation_mv) {
@@ -822,6 +872,9 @@ void diag_app_task(void *arg)
             observe_calendar(&records, &snapshot.clock, esp_timer_get_time() / 1000);
             snapshot.clock_sequence = event.sequence;
         }
+#ifdef CONFIG_GUDU_WIFI_LAN
+        if (lan_event) process_lan(&snapshot, &records, &timer_store, &event, now);
+#endif
         now = esp_timer_get_time();
         bool simulated_checkpoint_saved = false;
         if (now >= next_power) {

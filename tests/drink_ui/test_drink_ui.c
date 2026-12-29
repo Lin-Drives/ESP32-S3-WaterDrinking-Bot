@@ -30,6 +30,59 @@ static lvgl_probe_sample_t completed_refresh;
 static unsigned shown_waiting;
 static unsigned shown_committed;
 
+#ifdef CONFIG_GUDU_WIFI_LAN
+static drink_wifi_status_t wifi_fixture;
+static unsigned setup_requests;
+static unsigned setup_cancellations;
+
+/**
+ * @brief Supply the Wi-Fi worker state for the headless display.
+ * @param[out] out Receives the fixture Wi-Fi state.
+ */
+void drink_wifi_status(drink_wifi_status_t *out)
+{
+    *out = wifi_fixture;
+}
+
+/**
+ * @brief Report the test station's LAN address.
+ * @return Host-order station IPv4 address.
+ */
+uint32_t drink_wifi_ipv4(void)
+{
+    return wifi_fixture.ipv4;
+}
+
+/**
+ * @brief Capture a local request to start the provisioning access point.
+ * @return True to accept this test request.
+ */
+bool drink_wifi_request_setup(void)
+{
+    ++setup_requests;
+    return true;
+}
+
+/**
+ * @brief Capture a local request to cancel provisioning.
+ * @return True to accept this test request.
+ */
+bool drink_wifi_cancel_setup(void)
+{
+    ++setup_cancellations;
+    return true;
+}
+
+/**
+ * @brief Provide a fixed fake access code for visual assertions.
+ * @return The test session's access code.
+ */
+const char *drink_lan_access_code(void)
+{
+    return "012345ABCDEF";
+}
+#endif
+
 QueueHandle_t diag_events;
 QueueHandle_t diag_latest;
 uint8_t LCD_Backlight = 70;
@@ -296,7 +349,7 @@ static void accept_drink_command(void)
 }
 
 /**
- * @brief Check that all glyphs are real and a one-line caption fits its available width.
+ * @brief Check visible glyphs and the width of each line in a caption.
  * @param[in] text UTF-8 caption.
  * @param[in] font Font used by the label.
  * @param[in] max_width Available pixels, or zero for coverage check only.
@@ -306,13 +359,20 @@ static void check_caption(const char *text, const lv_font_t *font, int max_width
     uint32_t offset = 0;
     while (text[offset]) {
         uint32_t unicode = _lv_txt_encoded_next(text, &offset);
+        if (unicode == '\n') continue;
         lv_font_glyph_dsc_t glyph;
         assert(lv_font_get_glyph_dsc(font, &glyph, unicode, 0) && !glyph.is_placeholder);
     }
-    if (max_width != 0) {
-        int width = lv_txt_get_width(text, (uint32_t)strlen(text), font, 0, LV_TEXT_FLAG_NONE);
-        if (width > max_width) fprintf(stderr, "caption '%s' needs %d px, available %d px\n", text, width, max_width);
+    if (max_width == 0) return;
+    const char *line = text;
+    while (true) {
+        size_t length = strcspn(line, "\n");
+        int width = lv_txt_get_width(line, (uint32_t)length, font, 0, LV_TEXT_FLAG_NONE);
+        if (width > max_width) fprintf(stderr, "caption '%.*s' needs %d px, available %d px\n",
+                                      (int)length, line, width, max_width);
         assert(width <= max_width);
+        if (line[length] == '\0') break;
+        line += length + 1;
     }
 }
 
@@ -999,6 +1059,44 @@ int main(void)
     assert(draft.interval_minutes == 50 && draft.style == DRINK_STYLE_PLAYFUL);
     save_screen("settings");
 
+#ifdef CONFIG_GUDU_WIFI_LAN
+    wifi_fixture.state = DRINK_WIFI_NEEDS_SETUP;
+    tap(184, 138);
+    assert(visible == DRINK_UI_WIFI);
+    lv_obj_t *net_message = screens[visible].message;
+    assert(strcmp(lv_label_get_text(net_message), "Wi-Fi is not set up") == 0);
+    tap(166, 290);
+    assert(setup_requests == 1 && setup_cancellations == 0);
+    wifi_fixture = (drink_wifi_status_t){
+        .state = DRINK_WIFI_SETUP, .setup_ssid = "Gudu-123456", .setup_password = "01234567",
+    };
+    frame(35);
+    assert(strstr(lv_label_get_text(net_message), "Gudu-123456\nKey: 01234567"));
+    assert(strstr(lv_label_get_text(net_message), "http://192.168.4.1:8080/"));
+    check_caption(lv_label_get_text(net_message), &drink_font_zh, 224);
+    save_screen("wifi-setup");
+    wifi_fixture.state = DRINK_WIFI_TESTING;
+    frame(35);
+    assert(strcmp(lv_label_get_text(net_message), "Checking Wi-Fi...") == 0);
+    tap(166, 290);
+    assert(setup_requests == 1 && setup_cancellations == 1);
+    wifi_fixture = (drink_wifi_status_t){.state = DRINK_WIFI_ONLINE, .ipv4 = UINT32_C(0xc0a80164)};
+    frame(35);
+    assert(strstr(lv_label_get_text(net_message), "http://192.168.1.100/"));
+    assert(strstr(lv_label_get_text(net_message), "Access code\n012345ABCDEF"));
+    check_caption(lv_label_get_text(net_message), &drink_font_zh, 224);
+    save_screen("wifi-online");
+    wifi_fixture.setup_failed = true;
+    frame(35);
+    assert(strstr(lv_label_get_text(net_message), "Setup not saved"));
+    lv_area_t net_area;
+    lv_obj_get_coords(net_message, &net_area);
+    assert(net_area.y2 < 232);
+    tap(54, 292);
+    assert(visible == DRINK_UI_SETTINGS && !screens[DRINK_UI_WIFI].root);
+    assert(draft.interval_minutes == 50 && draft.style == DRINK_STYLE_PLAYFUL);
+#endif
+
     int64_t deadline = latest.drink.next_reminder_ms;
     tap(195, 17);
     assert(visible == DRINK_UI_CLOCK);
@@ -1043,6 +1141,35 @@ int main(void)
     tap(60, 294);
     assert(visible == DRINK_UI_SETTINGS && latest.drink.next_reminder_ms == deadline);
     assert(strcmp(lv_label_get_text(screens[visible].calendar), "2026-12-20 09:35") == 0);
+#ifdef CONFIG_GUDU_WIFI_LAN
+    backend.clock_from_lan = true;
+    drink_clock_open(&backend.clock_sync, UINT32_C(0x80000420), clock_ms);
+    assert(drink_clock_propose(&backend.clock_sync, candidate, clock_ms));
+    frame(35);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50);
+    tap(195, 17);
+    assert(visible == DRINK_UI_CLOCK && strstr(lv_label_get_text(clock_hint), "Wi-Fi"));
+    tap(175, 294);
+    assert(command.kind == DIAG_EVENT_CLOCK_CONFIRM && command.clock_request == UINT32_C(0x80000420));
+    backend.clock_sequence = command.sequence;
+    drink_clock_close(&backend.clock_sync, DRINK_CLOCK_SAVED);
+    frame(35);
+    tap(60, 294);
+    assert(visible == DRINK_UI_SETTINGS && latest.drink.next_reminder_ms == deadline);
+
+    drink_clock_open(&backend.clock_sync, UINT32_C(0x80000421), clock_ms);
+    assert(drink_clock_propose(&backend.clock_sync, candidate, clock_ms));
+    frame(35);
+    tap(195, 17);
+    assert(visible == DRINK_UI_CLOCK);
+    tap(60, 294);
+    assert(command.kind == DIAG_EVENT_CLOCK_CANCEL && command.clock_request == UINT32_C(0x80000421));
+    backend.clock_sequence = command.sequence;
+    backend.clock_from_lan = false;
+    drink_clock_close(&backend.clock_sync, DRINK_CLOCK_IDLE);
+    frame(35);
+    assert(visible == DRINK_UI_SETTINGS && draft.interval_minutes == 50);
+#endif
     unsigned before_back_repeat = sends;
     contact(40, 294, LV_INDEV_STATE_PRESSED);
     contact(120, 294, LV_INDEV_STATE_PRESSED);
